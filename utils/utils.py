@@ -48,7 +48,8 @@ def cycle(iterable):
 
 def load_data(Feeder, args, unseen_classes, seed_fun, batch_size, split_type='train', use_features=True, low_shot=False, percentage=0.1):
     data_loader = torch.utils.data.DataLoader(
-        dataset=Feeder(args.data_path, unseen_classes, split_type, use_features, low_shot, percentage),
+        dataset=Feeder(args.data_path, unseen_classes, split_type, use_features, low_shot, percentage,
+                       mask_mode=getattr(args, 'mask_mode', 'none')),
         batch_size=batch_size,
         shuffle=True if split_type == 'train' else False,
         num_workers=args.num_worker,
@@ -167,4 +168,3 @@ def task_definition(task):
         tmp[idx] = 1
         test_gzsl_label_dict[l] = tmp
     return num_classes, unseen_classes, seen_classes, train_label_dict, test_zsl_label_dict, test_gzsl_label_dict
-

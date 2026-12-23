@@ -5,6 +5,8 @@ import os.path as osp
 import numpy as np
 import pickle
 import logging
+import gc
+import shutil
 import h5py
 from sklearn.model_selection import train_test_split
 
@@ -223,21 +225,57 @@ def get_indices(performer, camera, evaluation='CS'):
     return train_indices, test_indices
 
 
+def materialize_split(skes_joints, indices, max_frames=300):
+    """Build [N, max_frames, 150] directly, without a second full-size copy."""
+    joints = np.zeros((len(indices), max_frames, 150), dtype=np.float32)
+    for out_idx, src_idx in enumerate(indices):
+        seq = skes_joints[int(src_idx)]
+        n = min(len(seq), max_frames)
+        if seq.shape[1] == 75:  # one actor: pad the second actor with zeros
+            joints[out_idx, :n, :75] = seq[:n]
+        else:
+            joints[out_idx, :n, :150] = seq[:n]
+    return joints
+
+
 if __name__ == '__main__':
     camera = np.loadtxt(camera_file, dtype=np.int64)  # camera id: 1, 2, 3
     performer = np.loadtxt(performer_file, dtype=np.int64)  # subject id: 1~40
     label = np.loadtxt(label_file, dtype=np.int64) - 1  # action label: 0~59
 
     frames_cnt = np.loadtxt(frames_file, dtype=np.int64)  # frames_cnt
-    skes_name = np.loadtxt(skes_name_file, dtype=np.string_)
+    skes_name = np.loadtxt(skes_name_file, dtype=str)
 
     with open(raw_skes_joints_pkl, 'rb') as fr:
         skes_joints = pickle.load(fr)  # a list
 
     skes_joints = seq_translation(skes_joints)
 
-    skes_joints = align_frames(skes_joints, frames_cnt)  # aligned to the same frame length
+    # Only the cross-subject split is needed by the robust part-expert pilot.
+    # Stream each split through disk instead of retaining the 10+ GB aligned
+    # array plus both copied splits in RAM (fails on a 16 GB Windows machine).
+    tmp_dir = osp.join(save_path, 'tmp_ntu60_splits')
+    os.makedirs(tmp_dir, exist_ok=True)
+    train_indices, test_indices = get_indices(performer, camera, evaluation='CS')
 
-    evaluations = ['CS', 'CV']
-    for evaluation in evaluations:
-        split_dataset(skes_joints, label, performer, camera, evaluation, save_path)
+    np.save(osp.join(tmp_dir, 'x_train.npy'), materialize_split(skes_joints, train_indices))
+    gc.collect()
+    np.save(osp.join(tmp_dir, 'x_test.npy'), materialize_split(skes_joints, test_indices))
+    gc.collect()
+
+    train_labels = label[train_indices]
+    test_labels = label[test_indices]
+    np.save(osp.join(tmp_dir, 'y_train.npy'), one_hot_vector(train_labels))
+    np.save(osp.join(tmp_dir, 'y_test.npy'), one_hot_vector(test_labels))
+    del skes_joints
+    gc.collect()
+
+    save_name = 'NTU60_CS.npz'
+    x_train = np.load(osp.join(tmp_dir, 'x_train.npy'), mmap_mode='r')
+    x_test = np.load(osp.join(tmp_dir, 'x_test.npy'), mmap_mode='r')
+    y_train = np.load(osp.join(tmp_dir, 'y_train.npy'), mmap_mode='r')
+    y_test = np.load(osp.join(tmp_dir, 'y_test.npy'), mmap_mode='r')
+    np.savez(save_name, x_train=x_train, y_train=y_train, x_test=x_test, y_test=y_test)
+    del x_train, x_test, y_train, y_test
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    print('Saved', save_name)

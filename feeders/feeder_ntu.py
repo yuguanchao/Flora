@@ -1,15 +1,23 @@
 import numpy as np
 from torch.utils.data import Dataset
+from .part_masks import apply_part_mask_array, validate_mask_mode
 
 
 class Feeder(Dataset):
-    def __init__(self, data_path, unseen_classes, split_type='train', use_features=True, low_shot=True, percentage=0.01):
+    def __init__(self, data_path, unseen_classes, split_type='train', use_features=True, low_shot=True, percentage=0.01, mask_mode='none'):
         self.data_path = data_path
         self.unseen_classes = unseen_classes
         self.split_type = split_type
         self.use_features = use_features
         self.low_shot = low_shot
         self.percentage = percentage
+        validate_mask_mode(mask_mode)
+        if use_features and mask_mode != 'none':
+            raise ValueError(
+                "mask_mode='{}' needs raw joint coordinates (use_features=False). "
+                "The pre-extracted 256-D feature vectors do not contain body-part positions.".format(mask_mode)
+            )
+        self.mask_mode = mask_mode
         if self.use_features:
             self.load_feature()
         else:
@@ -56,6 +64,9 @@ class Feeder(Dataset):
             raise NotImplementedError('data split only supports train/test')
         N, T, _ = self.data.shape
         self.data = self.data.reshape((N, T, 2, 25, 3)).transpose(0, 4, 1, 3, 2)
+        # data: [N, 3, T, 25, 2].  Apply the fixed missing-part mask after
+        # normalization/reshaping, so every split sees the same body-part setup.
+        self.data = apply_part_mask_array(self.data, self.mask_mode)
     
     def load_feature(self):
         # data: N C V T M
@@ -117,4 +128,3 @@ class Feeder(Dataset):
         contrast_data_numpy = np.array(contrast_data_numpy)
         return data_numpy, label, contrast_data_numpy, contrast_label, index
     
-

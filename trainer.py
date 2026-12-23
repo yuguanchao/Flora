@@ -1,4 +1,5 @@
 import torch
+import os
 import torch.optim as optim
 from torch.nn import functional as F
 import numpy as np
@@ -22,12 +23,12 @@ class Trainer:
         ##### ---- Initialize Best Accuracy ---- #####
         self.best_accuracy = [float('-inf')]*4  # [ZSL GZSL-Seen GZSL-Unseen GZSL-H]
 
-    
+
     def load_task(self):
         # load train and test data
         self.num_classes, self.unseen_classes, self.seen_classes, self.train_label_dict, self.test_zsl_label_dict, self.test_gzsl_label_dict = utils.task_definition(self.args.task_name)
         self.logger.info(f'Loading task done.')
-    
+
     def load_data(self):
         Feeder = utils.import_class(self.args.feeder)
         self.data_loader = dict()
@@ -40,7 +41,7 @@ class Trainer:
         self.train_loader_iter = utils.cycle(self.data_loader['train'])
         self.zsl_loader  = self.data_loader['test_zsl']
         self.gzsl_loader = self.data_loader['test_gzsl']
-    
+
     def load_mapping_model(self):
         self.mapping_model = MappingNet(args=self.args)
         self.logger.info(f'Loading mapping network done.')
@@ -48,7 +49,7 @@ class Trainer:
         self.mapping_model.train()
         self.optimizer_mapping = optim.AdamW(self.mapping_model.parameters(), lr=self.args.lr, weight_decay=self.args.weight_decay)
         self.logger.info(f'Loading mapping network optimizer done.')
-    
+
     def load_prototypes(self):
         if self.args.setting == 'ZSL':
             self.args.mixed_weights = self.args.mixed_weights[0]
@@ -57,7 +58,7 @@ class Trainer:
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
         # load semantcis prototypes
-        semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2) 
+        semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2)
         # load seen & unseen semantics similarity
         semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
         self.text_similarity = F.cosine_similarity(semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1)  # (60, 60)
@@ -72,7 +73,7 @@ class Trainer:
             self.attuned_semantics += self.args.mixed_weights / self.args.topk * topi_semantics  # seen+unseen token 768*2
         self.attuned_semantics += semantic_embeddings # seen+unseen token 768*2
         self.logger.info(f'Attuned Semantics Successfully.')
-    
+
     def train_learning_phase(self):
         ###### ---- Phase 1: Neighbor-aware Semantic Learning ---- #####
         avg_loss, avg_mu, avg_logvar, avg_recon = 0., 0., 0., 0.
@@ -118,9 +119,9 @@ class Trainer:
             true_label_array = torch.tensor([self.train_label_dict[l.item()] for l in label_idx]).cuda()
             true_label_array_contrastive = torch.tensor([self.train_label_dict[l.item()] for l in label_idx_contrastive]).cuda()
             # train
-            metrics = self.mapping_model.forward_phase2(gt_motion, gt_motion_contrastive, torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1), self.seen_classes, self.attuned_semantics)  
+            metrics = self.mapping_model.forward_phase2(gt_motion, gt_motion_contrastive, torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1), self.seen_classes, self.attuned_semantics)
             # Combined loss
-            loss = metrics['loss'] 
+            loss = metrics['loss']
             loss_fm = metrics['loss_flow_matching']
             loss_fm_con = metrics['loss_flow_matching_contrastive']
             self.optimizer_mapping.zero_grad()
@@ -148,7 +149,7 @@ class Trainer:
                     self.test_gzsl(nb_iter)
                 else:
                     raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
-        
+
         # print best accuracy
         self.print_best_accuracy()
 
@@ -157,7 +158,10 @@ class Trainer:
         self.mapping_model.eval()
         total_samples = 0
         correct_predictions = 0
-        for batch_idx, (gt_motion, label_idx, _, _, _) in enumerate(self.zsl_loader):
+        mse_errors = []
+        label_list = []
+        index_list = []
+        for batch_idx, (gt_motion, label_idx, _, _, sample_index) in enumerate(self.zsl_loader):
             with torch.no_grad():
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
                 true_label_array = torch.tensor([self.test_zsl_label_dict[l.item()] for l in label_idx]).cuda()
@@ -165,20 +169,29 @@ class Trainer:
                 res_dis = self.mapping_model.predict_zsl(gt_motion, self.unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
                 labels = torch.argmax(true_label_array, dim=1)
                 predictions = res_dis['predictions_idx']  # (bs,)
+                mse_errors.append(res_dis['mse_error'].detach().float().cpu())
+                label_list.append(labels.detach().long().cpu())
+                index_list.append(sample_index.detach().long().cpu())
                 correct_predictions += (predictions == labels).sum().item()
                 total_samples += gt_motion.size(0)
         accuracy_zsl = 100 * correct_predictions / total_samples
-        # update best accuracy
-        self.best_accuracy[0] = max(self.best_accuracy[0], accuracy_zsl)
+        # update best accuracy and keep the score matrix for reranking analysis
+        if accuracy_zsl > self.best_accuracy[0]:
+            self.best_accuracy[0] = accuracy_zsl
+            errors = torch.cat(mse_errors, dim=0).numpy()
+            labels_all = torch.cat(label_list, dim=0).numpy()
+            indices_all = torch.cat(index_list, dim=0).numpy()
+            self._save_artifacts('zsl', errors, labels_all, accuracy_zsl, nb_iter, indices_all)
         self.logger.info(f"Iter {nb_iter}: ZSL Accuracy: {accuracy_zsl:.2f}% ")
         self.mapping_model.train()
-    
+
     def test_gzsl(self, nb_iter):
         self.mapping_model.eval()
         total_samples = 0
         correct_predictions = 0
         label_statistics = []
         pred_list = []
+        mse_errors = []
         for batch_idx, (gt_motion, label_idx, _, _, _) in enumerate(self.gzsl_loader):
             with torch.no_grad():
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
@@ -187,14 +200,16 @@ class Trainer:
                 res_dis = self.mapping_model.predict_gzsl(gt_motion, self.seen_classes, self.unseen_classes, self.attuned_semantics)
                 labels = torch.argmax(true_label_array, dim=1)
                 predictions = res_dis['predictions_idx']  # (bs, num_noise)
+                mse_errors.append(res_dis['mse_error'].detach().float().cpu())
                 correct_predictions += (predictions == labels).sum().item()
                 label_statistics.append(labels.cpu().numpy())  # 记录标签统计
                 pred_list.append(predictions.cpu().numpy())  # (bs, n)
                 total_samples += gt_motion.size(0)
 
-        # store statistics 
+        # store statistics
         label_statistics = np.concatenate(label_statistics, axis=0)  # n
         pred_list = np.concatenate(pred_list, axis=0)  # n
+        errors = torch.cat(mse_errors, dim=0).numpy()
         # gzsl
         seen_total_samples, unseen_total_samples = 0, 0
         seen_correct_samples, unseen_correct_samples = 0, 0
@@ -220,7 +235,50 @@ class Trainer:
             self.best_accuracy[1] = seen_accuracy
             self.best_accuracy[2] = unseen_accuracy
             self.best_accuracy[3] = harmonic_mean
+            self._save_artifacts('gzsl', errors, label_statistics, harmonic_mean, nb_iter)
         self.mapping_model.train()
+
+    def _save_artifacts(self, split, errors, labels, accuracy, nb_iter, indices=None):
+        """Save trainable expert weights and per-class errors at the best epoch.
+
+        ``errors`` has one row per test sample.  ZSL columns follow
+        ``self.unseen_classes``.  GZSL columns follow the raw class ids 0..C-1.
+        The frozen Shift-GCN and CLIP weights are intentionally not duplicated.
+        """
+        trainable_prefixes = (
+            'semantic_encoder.', 'motion_encoder.', 'motion_decoder.',
+            'semantic_decoder.', 'velocity_predictor.',
+        )
+        state = {
+            k: v.detach().cpu()
+            for k, v in self.mapping_model.state_dict().items()
+            if k.startswith(trainable_prefixes)
+        }
+        checkpoint_path = os.path.join(self.args.out_dir, f'best_{split}.pt')
+        torch.save({
+            'state_dict': state,
+            'mask_mode': self.args.mask_mode,
+            'task_name': self.args.task_name,
+            'iteration': int(nb_iter),
+            'accuracy': float(accuracy),
+        }, checkpoint_path)
+
+        if split == 'zsl':
+            classes = np.asarray(self.unseen_classes, dtype=np.int64)
+        else:
+            classes = np.arange(self.num_classes, dtype=np.int64)
+        scores_path = os.path.join(self.args.out_dir, f'{split}_scores.npz')
+        payload = dict(
+            error=errors.astype(np.float32),
+            label=labels.astype(np.int64),
+            classes=classes,
+            accuracy=np.float32(accuracy),
+            iteration=np.int64(nb_iter),
+        )
+        if indices is not None:
+            payload['index'] = indices.astype(np.int64)
+        np.savez_compressed(scores_path, **payload)
+        self.logger.info(f"Saved best {split.upper()} checkpoint and scores to {self.args.out_dir}")
 
 
     def print_best_accuracy(self):
@@ -230,18 +288,7 @@ class Trainer:
             self.logger.info(f'Best GZSL Results: Seen: {self.best_accuracy[1]:.2f}% Unseen: {self.best_accuracy[2]:.2f}% H: {self.best_accuracy[3]:.2f}%')
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
-    
+
     def train(self):
         self.train_learning_phase()
         self.train_deciding_phase()
-        
-                
-        
-
-    
-    
-
-
-   
-   
-    

@@ -133,7 +133,7 @@ class MappingNet(nn.Module):
         
     def load_pretrained_models(self):
         # load shiftgcn model
-        if self.args.shiftgcn_checkpoint_path is not None:
+        if self.args.shiftgcn_checkpoint_path is not None and not self.args.use_features:
             self.shiftgcn = ShiftGCNModel(num_class=self.args.num_class, num_point=self.args.num_point, num_person=self.args.num_person, graph=self.args.graph, graph_args=self.args.graph_args).to('cuda')
             self.shiftgcn.load_state_dict(torch.load(self.args.shiftgcn_checkpoint_path, map_location='cpu'))
             self.shiftgcn.requires_grad_(False)
@@ -317,6 +317,7 @@ class MappingNet(nn.Module):
         predictions_idx = torch.argmin(mse_error_list, dim=1)  # B, 
         return {
             'predictions_idx': predictions_idx,  # B, 
+            'mse_error': mse_error_list,  # [B, C_unseen], lower = more compatible
         }
     
     @torch.no_grad()
@@ -347,6 +348,7 @@ class MappingNet(nn.Module):
             mse_error = F.mse_loss(pred_velocity, target_velocity, reduction='none').mean(2).mean(1) # B
             mse_error_list.append(mse_error.view(B, 1))
         mse_error_list = torch.cat(mse_error_list, dim=1)  # B, unseen_classes + seen_classes
+        raw_mse_error = mse_error_list.clone()
         # determine the skeleton sample is from seen domain or unseen domain
         mse_error_seen_min = torch.min(mse_error_list[:, seen_classes], dim=1).values   # B
         mse_error_unseen_min = torch.min(mse_error_list[:, unseen_classes], dim=1).values  # B
@@ -362,10 +364,8 @@ class MappingNet(nn.Module):
         predictions_idx = torch.argmin(mse_error_list, dim=1)  # B,
         return {
             'predictions_idx': predictions_idx,  # B, 
+            'mse_error': raw_mse_error,  # [B, C_all], columns follow raw class id 0..59
         }
-
-
-
 
 
 

@@ -8,7 +8,11 @@ import math
 import sys
 sys.path.append("./models/shiftgcn/Temporal_shift/")
 
-from cuda.shift import Shift
+try:
+    from cuda.shift import Shift
+except ImportError:
+    # Windows / machines without the compiled Shift-GCN CUDA extension.
+    from .torch_shift import Shift
 import copy
 
 
@@ -244,6 +248,5 @@ class ShiftGCNExtractor(nn.Module):
 
 
         
-
 
 

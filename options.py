@@ -60,6 +60,10 @@ def get_args_parser():
     parser.add_argument('--data-path', type=str, default='/root/autodl-tmp/Neuron/data/ntu60/NTU60_CS.npz', help='path to the skeleton data or feature')
     parser.add_argument('--low-shot', action='store_true', help='low-shot training setting')
     parser.add_argument('--percentage', type=float, default=0.1, help='percentage of samples for low-shot training')
+    parser.add_argument('--mask-mode', type=str, default='none',
+                        help='body-part mask for raw NTU-60 coordinates: none, upper_only, '
+                             'missing_left_arm, missing_right_arm, missing_left_leg, '
+                             'missing_right_leg, missing_upper_body')
 
     # test
     parser.add_argument('--step-ratio', type=float, default=0.5, help='ratio of steps for testing')
