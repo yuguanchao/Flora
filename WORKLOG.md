@@ -710,3 +710,26 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
   （即 atom-neighbor 控制实验后、带 `--neighbor-weight-source text` 的版本）。
 - 本 WORKLOG 文件的人为保留：这两节的实验记录保留在此作为后人查阅（代码已回滚，git history 仍可查）。
 - 后续：按用户 22:22 的 fine-grained anchored experts 想法继续（先确认 anchor joint ids）。
+
+---
+
+## 2026-12-24｜f61ea60 之后｜anchored fine-grained upper 第一版
+
+- 用户确认继续 anchored 方案，并澄清“手”只包括**手腕**（6,10），不含 Hand/HandTip/Thumb。
+  按其他默认（腰 0,1,20；肘5,9；膝13,17；脚15,19），最终 anchor A =
+  `{0,1,5,6,9,10,13,15,17,19,20}`（11个，常驻全部 anchored experts）。
+- 剩余可选节点 R = `{2,3,4,7,8,11,12,14,16,18,21,22,23,24}`。
+  `anchored_upper` 保留 A + 上半身可选 `{2,3,4,7,8,11,21,22,23,24}`，
+  移除下半身非固定 `{12,14,16,18}`（双髋、双脚踝）；实际保留 21/25 关节（膝/脚仍作为锚点）。
+  注意：它已经不是旧 upper_only；anchor 含双肘/双腕，所以 anchored expert 无法再“缺整条胳膊”，
+  只能移除可选的 Hand/HandTip/Thumb。
+- 代码改动（待提交）：
+  - `feeders/part_masks.py`：新增 `anchored_upper` mask `[12,14,16,18]`，并记录
+    `ANCHOR_JOINTS/ANCHOR_OPTIONAL_UPPER/ANCHOR_OPTIONAL_LOWER` 常量；
+  - `semantics/ntu60_competence.json`：新增 `anchored_upper`，为受控对照沿用 `upper_only`
+    同样45个合格类（48/12 ->39 seen /6 unseen）；这是语义文本范围，不声称严格最小 competence；
+  - `options.py`：mask-mode help 同步（包含 missing_one_arm、anchored_upper）。
+- 本地测试：anchor 11个、mask 只零掉 `[12,14,16,18]`；py_compile通过；本地 raw 2轮 smoke exit0：
+  `Competence filter 'anchored_upper': 39 seen classes for training, 6 unseen classes for evaluation.`
+  保存 `best_zsl.pt`/`zsl_scores.npz`（17.27%是2轮随机smoke，无意义）；smoke输出已清理。
+- 尚未训练正式 anchored_upper。建议下一步只训这一个，与 baseline full 65.48% 和旧 upper_only 对比。

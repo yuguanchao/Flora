@@ -28,7 +28,17 @@ NTU_MASKS = {
     "missing_right_leg": [16, 17, 18, 19],
     # Keep SpineBase + hips + legs; zero head/torso/arms.
     "missing_upper_body": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24],
+    # Anchored fine-grained expert: always keep the shared anchor joints
+    # {0,1,20, 5,9, 6,10, 13,17, 15,19}; the first anchored view removes only
+    # lower-body non-anchor joints (both hips and both ankles), leaving the
+    # knee/foot anchors and every upper-body optional joint visible.
+    "anchored_upper": [12, 14, 16, 18],
 }
+
+# Shared anchors of the anchored fine-grained expert family (NTU 25-joint ids).
+ANCHOR_JOINTS = [0, 1, 5, 6, 9, 10, 13, 15, 17, 19, 20]
+ANCHOR_OPTIONAL_UPPER = [2, 3, 4, 7, 8, 11, 21, 22, 23, 24]
+ANCHOR_OPTIONAL_LOWER = [12, 14, 16, 18]
 
 # Side-agnostic single-arm mask: each sample randomly loses either the left or
 # the right arm (using the numpy RNG seeded by utils.init_seed).  This is a

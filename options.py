@@ -63,7 +63,7 @@ def get_args_parser():
     parser.add_argument('--mask-mode', type=str, default='none',
                         help='body-part mask for raw NTU-60 coordinates: none, upper_only, '
                              'missing_left_arm, missing_right_arm, missing_left_leg, '
-                             'missing_right_leg, missing_upper_body')
+                             'missing_right_leg, missing_upper_body, missing_one_arm, anchored_upper')
     parser.add_argument('--competence-path', type=str, default=None,
                         help='JSON defining which classes each masked expert is allowed to train on/score. '
                              'Only applied when mask_mode is not none; no entry means no filtering.')

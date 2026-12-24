@@ -261,6 +261,42 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
 
 若这个控制版仍低于 65.48%，则 atom-neighbor 这条线停止。
 
+### Anchored fine-grained experts：第一版 `anchored_upper`
+
+用户指定的不变节点（手=手腕，不含 Hand/HandTip/Thumb）：
+
+```text
+anchor A = {0,1,20} (腰/脊) ∪ {5,9} (肘) ∪ {6,10} (腕) ∪ {13,17} (膝) ∪ {15,19} (脚)
+           共 11 个，任何 anchored expert 都保留。
+```
+
+第一版 `--mask-mode anchored_upper` 在 A 基础上**只移除下半身非固定节点** `{12,14,16,18}`
+（双髋、双脚踝）；保留 21/25 个关节，仍看见膝/脚锚点，因此它不是旧的 upper_only。
+为保持文本作用范围一致，`semantics/ntu60_competence.json` 给 `anchored_upper` 配了与
+`upper_only` 相同的 45 个合格类（48/12 下 39 seen / 6 unseen），用于对照“仅把上半身 view 扩成
+anchored view 是否更好”。这是一个有意的受控选择，不声称它是严格最小 competence。
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode anchored_upper --seed 1 \
+  --out-dir output/anchor_pilot/ntu60_unseen12_anchored_upper
+
+python tools/evaluate_rerank.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --expert output/anchor_pilot/ntu60_unseen12_anchored_upper/zsl_scores.npz \
+  --ks 1 2 3 5 8 12 \
+  --json output/anchor_pilot/ntu60_unseen12_anchored_upper_rerank.json
+
+python tools/evaluate_confidence_gate.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --expert output/anchor_pilot/ntu60_unseen12_anchored_upper/zsl_scores.npz \
+  --fixed-tau 0.005 \
+  --json output/anchor_pilot/ntu60_unseen12_anchored_upper_confidence.json
+```
+
+注意：anchor 包含双肘/双腕，所以任何 anchored expert 都不能再“缺整条胳膊”；最多只能移除非固定
+的 Hand/HandTip/Thumb。需要做 anchored 的缺手变体时先和用户确认具体删哪些可选节点。
+
 ### 第三专家 missing_one_arm 的第一版设定（探索）
 
 - `missing_one_arm`：每条样本随机遮左臂或右臂，在 `utils.init_seed(seed)` 后由 numpy RNG 决定；训练/测试都会这样遮。
