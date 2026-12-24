@@ -1,0 +1,55 @@
+# Raw-coordinate pilot for NTU-60 55/5 seen/unseen (same NTU60_CS.npz).
+# First preselected secondary split; keep every split result in WORKLOG.
+# Need pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen55_unseen5.pt
+
+seed: 1
+out_dir: output/split_sweep/ntu60_55_5/full
+task_name: ntu60_xsub_seen55_unseen5
+
+num_class: 55
+num_point: 25
+num_person: 2
+graph: graph.ntu_rgb_d.Graph
+graph_args:
+  labeling_mode: 'spatial'
+
+sigma_min: 1e-5
+sigma_max: 1.0
+ske_dim: 256
+latent_dim: 768
+text_dim: 1536
+dit_layers: 1
+num_heads: 12
+mlp_ratio: 4.0
+lambda_cfm: 0.1
+lambda_align: 0.1
+
+shiftgcn_checkpoint_path: pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen55_unseen5.pt
+clip_checkpoint_path: clip-vit-large-patch14-336
+
+lr: 1e-4
+weight_decay: 0.01
+align_iter: 1000
+total_iter: 1200
+train_batch_size: 64
+test_batch_size: 64
+print_iter: 10
+eval_iter: 10
+step_ratio: 0.5
+
+feeder: feeders.feeder_ntu.Feeder
+data_path: data/ntu60/NTU60_CS.npz
+use_features: False
+low_shot: False
+percentage: 0.1
+num_worker: 0
+mask_mode: none
+competence_path: semantics/ntu60_competence.json
+
+semantic_path: semantics
+max_length: 35
+topk: 1
+mixed_weights: [0.6, 0.3]
+
+calibration_factor: 0.75
+setting: ZSL

@@ -126,6 +126,44 @@ CUDA_VISIBLE_DEVICES=0 python tools/evaluate_confidence_gate.py \
 # seed 3 换 CUDA_VISIBLE_DEVICES=1，输出目录换成 seed3
 ```
 
+### 换 split 的探索（先做一个预注册的 NTU-60 55/5）
+
+不要在多 split 上挑最高的结果。先只选一个标准 NTU-60 X-sub **55/5** split：
+`[10,11,19,26,56]` 为 unseen（1-based A11 reading, A12 writing, A20 put on a hat,
+A27 jump up, A57 touch pocket）。
+
+- 配置：`configs/robust/ntu60_xsub_unseen5_raw.yaml`，复用同一份 `data/ntu60/NTU60_CS.npz` 和
+  `semantics/ntu60_competence.json`；
+- 服务器还需要 `pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen55_unseen5.pt`（3.68MB）；
+- upper competence 在这 5 个类中覆盖 `[10,11,19]`（seen 42 类训练），missing_one_arm 覆盖 `[26,56]`（seen 13 类训练）；
+- 由于 unseen 只有 5 类，任何 +1 个样本都是 0.03pp 量级；结果噪声很大，只做探索，不作为“找更强结果”的筛选。
+
+训练 full + upper（seed1）：
+
+```bash
+python tools/run_ntu60_pilot.py \
+  --config configs/robust/ntu60_xsub_unseen5_raw.yaml \
+  --seed 1 \
+  --full-out output/split_sweep/ntu60_55_5/full \
+  --upper-out output/split_sweep/ntu60_55_5/upper \
+  --report output/split_sweep/ntu60_55_5/rerank.json
+
+python main.py --config configs/robust/ntu60_xsub_unseen5_raw.yaml \
+  --mask-mode missing_one_arm --seed 1 \
+  --out-dir output/split_sweep/ntu60_55_5/missing_one_arm
+
+python tools/evaluate_confidence_gate.py \
+  --full output/split_sweep/ntu60_55_5/full/zsl_scores.npz \
+  --expert output/split_sweep/ntu60_55_5/upper/zsl_scores.npz \
+  --fixed-tau 0.005 --json output/split_sweep/ntu60_55_5/confidence_sweep.json
+
+python tools/evaluate_competence_lattice.py \
+  --full output/split_sweep/ntu60_55_5/full/zsl_scores.npz \
+  --upper output/split_sweep/ntu60_55_5/upper/zsl_scores.npz \
+  --arm output/split_sweep/ntu60_55_5/missing_one_arm/zsl_scores.npz \
+  --json output/split_sweep/ntu60_55_5/lattice_sweep.json
+```
+
 ## 3. 其他缺部位专家 / competence lattice 探索
 
 同一份 Config 通过 `--mask-mode` 切换：

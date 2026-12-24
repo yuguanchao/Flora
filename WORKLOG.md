@@ -425,3 +425,59 @@ python tools/evaluate_competence_lattice.py \
 
 它按 full top1/top2 的候选类别资格路由并给 raw-margin 探索扫描；**准确率校准尚未做，阈值扫描仅供找信号**。
 不要提前称有提升。
+
+---
+
+## 2026-12-24｜seed 1 三专家 competence-lattice 初测（exploratory）
+
+### 第三专家单独结果
+
+- `missing_one_arm`（随机遮左/右臂，competence = upper 补集 15 类，其中 unseen 6 类
+  `[5,15,42,56,58,59]`）正式 seed1 训练完成：
+  - 最好 ZSL：**55.49%**，在它的 6 个有资格 unseen 类 1647/3291 个样本上；
+  - 对照：full 在同 1647 个样本上约 **60.96%**（推得，来自 full 总正确 2155、upper 的 1644 子集上 full 正确 1151）。
+  缺臂专家单独比 full 弱约 5.5pp。
+
+### 三专家 routing sweep（raw relative margin，未做 accuracy calibration）
+
+full 不确定（full top1/top2 相对 margin ≤ τ）时，在**候选两类都属于该专家 competence**的专家中选
+相对 margin 最大者；无合格专家回退 full。seed1：
+
+| τ | routed upper/arm/fallback | changed | rerank_acc | net_vs_full |
+|---:|---:|---:|---:|---:|
+| 0.001 | 20 / 4 / 3267 | 16 | 65.60% | +4 |
+| 0.004 | 70 / 30 / 3191 | 43 | 65.69% | +7 |
+| **0.005** | **87 / 41 / 3163** | **59** | **65.85%** | **+12** |
+| 0.008 | 137 / 82 / 3072 | 97 | 65.76% | +9 |
+| 0.010 | 182 / 112 / 2997 | 121 | 65.72% | +8 |
+| 0.014 | 255 / 206 / 2830 | 153 | 65.60% | +4 |
+| 0.020 | 350 / 333 / 2608 | 195 | 65.69% | +7 |
+| 0.050 | 691 / 553 / 2047 | 296 | 65.60% | +4 |
+| 0.100 | 943 / 757 / 1591 | 340 | 65.51% | +1 |
+| 0.200 | 1156 / 856 / 1279 | 350 | 65.51% | +1 |
+| 0.300 | 1262 / 906 / 1123 | 350 | 65.51% | +1 |
+| 1.000 | 1305 / 983 / 1003 | 350 | 65.51% | +1 |
+
+- 最好仍是 τ=0.005：65.85%，比 full 65.48% 高 **+0.37pp**，净多对 **12/3291**。
+- 对比之前没有第三专家的 confidence gate（同 τ=0.005）：65.79%，净 +10。**加 missing_one_arm 只多对了 2 个样本**。
+- τ=1（所有完整覆盖 pair 都用 margin 最大的有资格专家）只有 +1 个，说明效果集中在极小不确定区域。
+- 这仍是 **seed1 + 事后扫 τ 的探索结果**，没有校准，也没有多 seed 验证；不能宣称有效。
+  若继续验证：要固定 τ=0.005，并给 seed2/3 各训练一个同协议的 `missing_one_arm` 专家（full/upper 已有），
+  再看净增益是否重现；以目前 +2 的增量看，预期很弱。
+
+---
+
+## 2026-12-24｜待提交｜换 split：预注册 NTU-60 X-sub 55/5 探索配置
+
+- 用户问其他划分是否可能提升更高。为避免“多 split 挑最高”，只先选一个标准 split：**NTU-60 55/5**
+  （unseen `[10,11,19,26,56]`，即 A11 reading, A12 writing, A20 put on a hat, A27 jump up, A57 touch pocket）。
+- 新增 `configs/robust/ntu60_xsub_unseen5_raw.yaml`：同 `NTU60_CS.npz`、同 `semantics/ntu60_competence.json`，
+  `task_name: ntu60_xsub_seen55_unseen5`，`num_class: 55`，
+  `shiftgcn_checkpoint_path: pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen55_unseen5.pt`，
+  输出目录 `output/split_sweep/ntu60_55_5/...`。
+- 该 split 的 competence 切分：upper eligible unseen = `[10,11,19]`（seen 42 类训练），
+  missing_one_arm eligible unseen = `[26,56]`（seen 13 类训练）。所有其他 60 类标注仍复用全局 competence JSON。
+- 服务器目前只拷了 48/12 的 ShiftGCN 权重；本机有这个 3.68MB 的 55/5 权重，需要先上传到服务器：
+  `scp C:\Users\86157\flora\Flora\pretrain_skeleton\save_models\ntu60_ShiftGCN_xsub_seen55_unseen5.pt ubuntu@hh-server:~/Students/yuguanchao/flora1/pretrain_skeleton/save_models/`
+  （或用 VS Code 传文件）。
+- 尚未训练 55/5，也尚未验证新配置能跑；unseen 只有5类，任何 +1 样本≈0.03pp，波动会很大，只能探索。
