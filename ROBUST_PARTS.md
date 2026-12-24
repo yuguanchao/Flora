@@ -88,6 +88,23 @@ python tools/run_ntu60_pilot.py --skip-full --full-out output/robust/ntu60_unsee
 
 `full_recall_at_k` 是重排的天花板。`conditional_acc_given_recalled` 仅用于诊断，不能当最终结果。
 
+### confidence-triggered 两候选仲裁（额外诊断，不是上面的 top1_gate）
+
+如果设想是“full 在 top-1/top-2 之间不自信时才问专家”，用：
+
+```bash
+python tools/evaluate_confidence_gate.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --expert output/robust_comp/ntu60_unseen12_upper_only/zsl_scores.npz \
+  --json output/robust_comp/ntu60_unseen12_confidence_sweep.json
+```
+
+规则：full 的 top-2 必须**都**属于 upper 有资格的类；用相对间隔
+`(e2-e1)/(e2+e1)` 衡量“不自信”，因为两个独立专家的原始 MSE 尺度不可直接比较。
+当 full 的相对间隔 ≤ τ、upper 更倾向 full 的 top-2、且 upper 的相对间隔大于 full 时，才改判为 top-2。
+脚本会打印 τ 扫描；**这是在测试集上的探索性扫描，不能挑最好的 τ 直接当最终结果**，
+需要固定阈值后再在验证集/新 seed 上确认。
+
 ## 3. 其他缺部位专家（第一轮有信号后再开）
 
 同一份 Config 通过 `--mask-mode` 切换：
