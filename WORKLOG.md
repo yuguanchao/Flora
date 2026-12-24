@@ -481,3 +481,67 @@ full 不确定（full top1/top2 相对 margin ≤ τ）时，在**候选两类�
   `scp C:\Users\86157\flora\Flora\pretrain_skeleton\save_models\ntu60_ShiftGCN_xsub_seen55_unseen5.pt ubuntu@hh-server:~/Students/yuguanchao/flora1/pretrain_skeleton/save_models/`
   （或用 VS Code 传文件）。
 - 尚未训练 55/5，也尚未验证新配置能跑；unseen 只有5类，任何 +1 样本≈0.03pp，波动会很大，只能探索。
+
+---
+
+## 2026-12-24｜98335f9 之后｜NTU-60 X-sub 55/5 探索结果（预注册的一个 other split）
+
+代码版本：`98335f9 add NTU-60 55/5 raw split config for split generalization check`。
+server 用 `configs/robust/ntu60_xsub_unseen5_raw.yaml`，seed1，unseen=`[10,11,19,26,56]`（N_test=1368, C_full=5）。
+
+### full / upper / missing_one_arm 单独
+
+- `full`：**81.51%**（1368 个测试样本）。
+- `upper_only`：competence unseen 3 类 `[10,11,19]`，817 个合格真值样本；
+  - 同 817 子集：full 69.77%，upper 66.34%；
+  - fixes=21, breaks=49, both_correct=521, both_wrong=226；
+  - upper 在 55/5 上仍是更弱的专家（差 -3.43pp）。
+- `missing_one_arm`：competence 补集 unseen 2 类 `[26,56]`，551 个合格真值样本；日志显示
+  best ZSL = **100.00%（551/551）**；full 在这 551 上的正确数可由
+  1368×81.51%≈1115、upper 817 子集上 full 570 推得 545/551≈98.91%。该 subset 接近饱和，且只有2类。
+- 结论：这个 split 的 full 很强（81.51%），给专家留下的 headroom 很小。
+
+### 55/5 重排 / confidence / lattice
+
+- `run_ntu60_pilot.py` 的 `evaluate_rerank.py` 在默认 `--ks 1 2 3 5 8 12` 上训练完 full/upper 后报错
+  `ValueError: k=8 is outside [1, 5]`：因为 55/5 只有 C=5。这是收尾参数 bug，不是 data/training 错；
+  full/upper 的分数已成功保存。已修 `run_ntu60_pilot.py`：从 full score 读取 C，自动丢弃 >C 的 k
+  （本次会使用 `1,2,3,5`）。修好后可用 `--skip-full --skip-upper --config ... --full-out ... --upper-out ... --report ...` 只重跑评估。
+- 已打印的 `top1_gate`（k=1..5）：81.51 → k2 79.53（净 -27）、k3 79.46（-28）、k5 79.46（-28）；均低于 full。
+- `confidence gate`（固定 τ=0.005）：81.43%（净 **-1**，改判15）；整个 τ 扫描没有任何正 net，最高 81.51% (τ=.004/.008) 只是打平 full。
+- 三专家 `competence_lattice`（raw margin）：全 τ 都没有超过 full：
+
+| τ | routed upper/arm/fallback | changed | rerank_acc | net_vs_full |
+|---:|---:|---:|---:|---:|
+| 0.001 | 4 / 0 / 1364 | 3 | 81.43% | -1 |
+| 0.004 | 20 / 0 / 1348 | 14 | 81.51% | 0 |
+| 0.005 | 26 / 0 / 1342 | 15 | 81.43% | -1 |
+| 0.008 | 43 / 0 / 1325 | 20 | 81.51% | 0 |
+| 0.010 | 56 / 0 / 1312 | 25 | 81.43% | -1 |
+| 0.014 | 73 / 0 / 1295 | 26 | 81.36% | -2 |
+| 0.020 | 94 / 0 / 1274 | 35 | 81.14% | -5 |
+| 0.050 | 215 / 0 / 1153 | 52 | 80.70% | -11 |
+| 0.100 | 474 / 2 / 892 | 67 | 79.75% | -24 |
+| 0.200 | 688 / 6 / 674 | 70 | 79.53% | -27 |
+| 0.300 | 758 / 20 / 590 | 70 | 79.53% | -27 |
+| 1.000 | 778 / 29 / 561 | 70 | 79.53% | -27 |
+
+- 关键：在 τ=0.005 missing_one_arm 的 route 数是 **0**（只有到 τ≥0.1 才勉强覆盖2个）；100% 的 2 类专家几乎没有候选对覆盖。
+- **55/5 没有出现更高提升，反而固定 τ=0.005 为 -1 个样本（-0.08pp）、全 lattice 最好仅打平 full。**
+  说明 48/12 上 seed1 的 +0.37pp 不是“换 split 会更高”的可靠信号。
+
+---
+
+## 2026-12-24｜待提交｜更难的预注册 split：NTU-60 X-sub 30/30（用户选定）
+
+- 原本准备了 40/20 配置，但用户明确选择更难的 **30/30**，故未采用 40/20 配置，
+  只预注册以下这个：**NTU-60 30/30**，unseen 30 类
+  `[0,1,2,6,7,8,10,12,13,15,16,18,20,21,25,26,27,31,32,33,39,42,45,47,48,51,52,55,58,59]`，
+  N_test 约8243。
+- 新增 `configs/robust/ntu60_xsub_unseen30_raw.yaml`：`task_name: ntu60_xsub_seen30_unseen30`，
+  `num_class: 30`，权重 `pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen30_unseen30.pt`（3.65MB，需上传服务器），
+  输出 `output/split_sweep/ntu60_30_30/...`。
+- competence 切分随全局 JSON 自动生效：upper 覆盖 unseen 21 类、seen 24 类训练；
+  missing_one_arm 覆盖 unseen 9 类、seen 6 类训练；30 类被两专家完全划分，无混合未覆盖。
+- 若 30/30 仍不胜 full，就停止继续换 split / 扩专家。
+- 同时本地还留有 55/5 结果记录和 `run_ntu60_pilot.py` 的 ks 自动过滤修复（待提交）。

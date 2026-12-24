@@ -164,6 +164,41 @@ python tools/evaluate_competence_lattice.py \
   --json output/split_sweep/ntu60_55_5/lattice_sweep.json
 ```
 
+### 更难的预注册 split：NTU-60 X-sub 30/30（用户选定，只试这一个）
+
+配置文件：`configs/robust/ntu60_xsub_unseen30_raw.yaml`。unseen=
+`[0,1,2,6,7,8,10,12,13,15,16,18,20,21,25,26,27,31,32,33,39,42,45,47,48,51,52,55,58,59]`
+（30 个类，N_test 约 8243）。
+
+- upper competence 覆盖 21 个 unseen 类（seen 24 类训练）；
+- missing_one_arm 覆盖剩下 9 个 unseen 类（seen 6 类训练）；
+- 两个集合仍然完整划分 30 个类，无混合未覆盖类；
+- 需要 `pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen30_unseen30.pt`（3.65MB），从本机上传；
+- 跑完无论高低都记录；若仍不胜 full，就停止换 split / 扩专家。
+
+```bash
+python tools/run_ntu60_pilot.py \
+  --config configs/robust/ntu60_xsub_unseen30_raw.yaml --seed 1 \
+  --full-out output/split_sweep/ntu60_30_30/full \
+  --upper-out output/split_sweep/ntu60_30_30/upper \
+  --report output/split_sweep/ntu60_30_30/rerank.json
+
+python main.py --config configs/robust/ntu60_xsub_unseen30_raw.yaml \
+  --mask-mode missing_one_arm --seed 1 \
+  --out-dir output/split_sweep/ntu60_30_30/missing_one_arm
+
+python tools/evaluate_confidence_gate.py \
+  --full output/split_sweep/ntu60_30_30/full/zsl_scores.npz \
+  --expert output/split_sweep/ntu60_30_30/upper/zsl_scores.npz \
+  --fixed-tau 0.005 --json output/split_sweep/ntu60_30_30/confidence_sweep.json
+
+python tools/evaluate_competence_lattice.py \
+  --full output/split_sweep/ntu60_30_30/full/zsl_scores.npz \
+  --upper output/split_sweep/ntu60_30_30/upper/zsl_scores.npz \
+  --arm output/split_sweep/ntu60_30_30/missing_one_arm/zsl_scores.npz \
+  --json output/split_sweep/ntu60_30_30/lattice_sweep.json
+```
+
 ## 3. 其他缺部位专家 / competence lattice 探索
 
 同一份 Config 通过 `--mask-mode` 切换：

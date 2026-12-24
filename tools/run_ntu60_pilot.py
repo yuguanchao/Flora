@@ -22,6 +22,8 @@ import os
 import subprocess
 import sys
 
+import numpy as np
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,8 +58,19 @@ def main():
 
     full_scores = os.path.join(args.full_out, "zsl_scores.npz")
     upper_scores = os.path.join(args.upper_out, "zsl_scores.npz")
+    # Splits with fewer unseen classes (e.g. NTU-60 55/5 has C=5) cannot have
+    # a top-8/top-12 column; keep only valid k values instead of crashing after
+    # both trainings have already finished.
+    with np.load(full_scores) as score_file:
+        c_full = len(score_file["classes"])
+    ks = [k for k in args.ks if 1 <= k <= c_full]
+    ignored = [k for k in args.ks if k not in ks]
+    if ignored:
+        print("Skipping ks larger than the full candidate count {}: {}".format(c_full, ignored), flush=True)
+    if not ks:
+        raise ValueError("no valid k in --ks {} for {} candidates".format(args.ks, c_full))
     run([py, "tools/evaluate_rerank.py", "--full", full_scores,
-         "--expert", upper_scores, "--ks", *[str(k) for k in args.ks],
+         "--expert", upper_scores, "--ks", *[str(k) for k in ks],
          "--json", args.report])
 
 
