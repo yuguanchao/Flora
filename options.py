@@ -75,6 +75,18 @@ def get_args_parser():
     parser.add_argument('--neighbor-weight-source', type=str, default='selected', choices=['selected', 'text'],
                         help="weight for the chosen neighbor: 'selected' = its neighbor-mode similarity; "
                              "'text' = original text cosine at the atom-selected neighbor (selection-only control)")
+    # Exploratory alternative to neighbor-aware semantic smoothing.  Supplying
+    # a cluster JSON disables neighbor feature aggregation completely; no
+    # additional learnable module is introduced.
+    parser.add_argument('--cluster-path', type=str, default=None,
+                        help='optional manual class-cluster JSON. When set, use raw class texts '
+                             'as fine anchors plus a coarse cluster prototype and a same-cluster margin.')
+    parser.add_argument('--cluster-align-weight', type=float, default=0.1,
+                        help='weight of the coarse skeleton-to-cluster-prototype moment loss (phase 1)')
+    parser.add_argument('--cluster-margin-weight', type=float, default=0.1,
+                        help='weight of the same-cluster flow-error margin loss (phase 2); 0 disables it')
+    parser.add_argument('--cluster-margin', type=float, default=0.01,
+                        help='required relative flow-error gap (e_B-e_A)/(e_A+e_B) inside a cluster')
 
     # test
     parser.add_argument('--step-ratio', type=float, default=0.5, help='ratio of steps for testing')

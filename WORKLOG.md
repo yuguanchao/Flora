@@ -657,3 +657,31 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
   但邻居权重改用原始 CLIP `text_similarity` 在该邻居上的值；用来把“邻居选择”和“权重尺度”拆开。
   text 模式下该开关 no-op。
 - 控制训练命令与结果待补：`output/atom_neighbors/ntu60_unseen12_atom_select_text_weight`。
+
+### 控制结果（8660000 之后，seed1，NTU-60 48/12）
+
+- `--neighbor-mode atom --neighbor-weight-source text`：**Best ZSL = 55.48%**，baseline 65.48%，
+  **仍低 -10.00pp**（相对 atom both 53.42 只回升2.06pp）。
+- 说明即使换成原始 CLIP cosine 给 atom 选出的邻居加权（同度量），性能仍大幅下降：
+  **atom Jaccard 选出的邻居本身与 Flora 训练需要的语义邻域不匹配**，不是单纯的权重尺度问题。
+  即使这个控制还不是“固定原 top1 cosine 系数”的极端严格版，-10pp 的差距已足以否定当前手工 atom 邻居替换。
+- **决定：atom-neighbor 这条最小改造停止，不再加 atom loss、不继续调词表碰运气。**
+  如未来重提，必须先做零训练的运动学一致性审计（atom 邻居 vs 骨架运动邻居）并换可学习的原子表示，
+  而不是继续拿当前60类手工标注跑测试集。
+
+---
+
+## 2026-12-24｜未提交｜手动文本簇粗对齐 + 簇内 margin pilot
+
+- 新文件 `semantics/ntu60_manual_clusters_k10.json`：NTU-60 60 类，人工按语义分 10 簇，
+  簇大小 `[4,4,7,9,8,3,8,8,2,7]`，每簇有 seen；只按类名先验，不按 test 错分调。
+- 新文件 `utils/clusters.py`：校验人工簇并生成簇原型（每簇内 raw token 特征均值）。
+- `options.py`：新增 `--cluster-path`、`--cluster-align-weight`(0.1)、
+  `--cluster-margin-weight`(0.1)、`--cluster-margin`(0.01)。
+- `trainer.py`：有 cluster-path 时**完全关闭 neighbor-aware smoothing**，类锚点用 raw text；
+  phase 1 传簇原型粗对齐（同原 μ/logvar moment MSE，λ=0.1）；phase 2 传同簇竞争类算 flow-error margin。
+- `models/fm.py`：`forward_phase1` 加簇原型粗对齐损失，`forward_phase2` 加簇内相对 margin；
+  `predict_zsl/predict_gzsl` 不变，推理仍全类，不硬 route/test 调参。
+- 新文件 `CLUSTER_PILOT.md`：机制、命令、对照和注意事项。
+- 本地 feature-path smoke（`align_iter=2,total_iter=4,batch=16`）跑通，保存 `best_zsl.pt`/`zsl_scores.npz`；
+  原 text-neighbor 路径 regression smoke 也跑通。准确率无意义；真实训练待服务器跑。
