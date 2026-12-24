@@ -671,7 +671,7 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
 
 ---
 
-## 2026-12-24｜未提交｜手动文本簇粗对齐 + 簇内 margin pilot
+## 2026-12-24｜c8daf93（已回滚）｜手动文本簇粗对齐 + 簇内 margin pilot
 
 - 新文件 `semantics/ntu60_manual_clusters_k10.json`：NTU-60 60 类，人工按语义分 10 簇，
   簇大小 `[4,4,7,9,8,3,8,8,2,7]`，每簇有 seen；只按类名先验，不按 test 错分调。
@@ -686,7 +686,7 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
 - 本地 feature-path smoke（`align_iter=2,total_iter=4,batch=16`）跑通，保存 `best_zsl.pt`/`zsl_scores.npz`；
   原 text-neighbor 路径 regression smoke 也跑通。准确率无意义；真实训练待服务器跑。
 
-## 2026-12-24｜未提交｜random-neighbor 控制开关
+## 2026-12-24｜29d873b（已回滚）｜random-neighbor 控制开关
 
 - 目的：检验 Flora 的 neighbor smoothing 收益来自语义邻居身份，还是类无关的
   anchor mixing / 正则（合并簇替代失败、atom-neighbor −10pp、raw-only −2.55pp 后的机制诊断）。
@@ -696,3 +696,17 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
   其余 VAE/flow/训练超参不变。
 - 新文件 `RANDOM_NEIGHBOR_CONTROL.md`：说明控制设计、命令、比较基准（65.48/62.93）和先 seed1 后多 seed 的验收。
 - 默认 text 模式不变；不引入新可学习参数。
+
+---
+
+## 2026-12-24｜回滚 c8daf93 + 29d873b｜回到 atom-control 完成后的可用状态
+
+- 用户要求把这两笔自行加入的 exploration（manual cluster pilot、random-neighbor control）
+  的代码改回来，继续之前的流程。为不改写已 push 的历史，采用**追加 revert commit**而不是 reset/force。
+- 已本地打备份 tag：`backup/before-revert-29d873b`（指向 29d873b）；
+  `git revert --no-commit 29d873b c8daf93` 成功无冲突。
+- 回滚后删除了 CLUSTER_PILOT.md、RANDOM_NEIGHBOR_CONTROL.md、utils/clusters.py、
+  semantics/ntu60_manual_clusters_k10.json，并恢复 models/fm.py、options.py、trainer.py 到 **8660000** 的代码状态
+  （即 atom-neighbor 控制实验后、带 `--neighbor-weight-source text` 的版本）。
+- 本 WORKLOG 文件的人为保留：这两节的实验记录保留在此作为后人查阅（代码已回滚，git history 仍可查）。
+- 后续：按用户 22:22 的 fine-grained anchored experts 想法继续（先确认 anchor joint ids）。

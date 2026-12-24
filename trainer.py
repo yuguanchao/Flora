@@ -7,12 +7,10 @@ from models.fm import MappingNet
 import utils.utils as utils
 from utils.competence import load_competence_classes
 from utils.atoms import load_atom_sets, jaccard_similarity_matrix
-from utils.clusters import load_manual_clusters, make_cluster_prototypes
 
 class Trainer:
     def __init__(self, args):
         self.args = args
-        self.cluster_enabled = False
         ##### ---- Logger ---- #####
         self.logger = utils.get_logger(self.args.out_dir)
         self.logger.info(f'Training Flora on {args.task_name} dataset.')
@@ -109,41 +107,6 @@ class Trainer:
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
         semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2)
-        cluster_path = getattr(self.args, 'cluster_path', None)
-        if cluster_path is not None:
-            # Manual-cluster pilot: remove Flora's top-k neighbor smoothing
-            # completely. Class anchors stay raw; a cluster prototype adds a
-            # coarse target, and the deciding phase adds a same-cluster margin.
-            if getattr(self.args, 'neighbor_mode', 'text') != 'text':
-                raise ValueError("--cluster-path cannot be combined with --neighbor-mode other than text")
-            if self.args.mask_mode != 'none' or self.competence_active:
-                raise NotImplementedError("--cluster-path is currently supported only for the full expert (mask_mode=none)")
-            class_to_cluster, cluster_members = load_manual_clusters(cluster_path, semantic_embeddings.shape[0])
-            train_clusters = {class_to_cluster[c] for c in self.train_classes}
-            empty_for_training = [k for k in range(len(cluster_members)) if k not in train_clusters]
-            if empty_for_training:
-                raise ValueError(
-                    "Every manual cluster needs at least one training class; "
-                    "clusters with no seen/training class: {}".format(empty_for_training)
-                )
-            self.attuned_semantics = semantic_embeddings.clone()
-            self.cluster_members = cluster_members
-            self.class_to_cluster = torch.tensor(
-                class_to_cluster, dtype=torch.long, device=semantic_embeddings.device
-            )
-            self.cluster_prototypes = make_cluster_prototypes(semantic_embeddings, cluster_members)
-            self.cluster_enabled = True
-            self.logger.info(
-                "Semantic mode: manual clusters from {} ({} clusters; neighbor aggregation disabled; "
-                "class anchors = raw class text features).".format(cluster_path, len(cluster_members))
-            )
-            self.logger.info("Cluster sizes: {}.".format([len(m) for m in cluster_members]))
-            self.logger.info(
-                "Cluster losses: coarse align weight={} (phase 1), margin weight={}, relative margin={} (phase 2).".format(
-                    self.args.cluster_align_weight, self.args.cluster_margin_weight, self.args.cluster_margin
-                )
-            )
-            return
         semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
         text_similarity = F.cosine_similarity(
             semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1
@@ -165,17 +128,13 @@ class Trainer:
             )
         elif neighbor_mode == 'text':
             similarity = text_similarity
-        elif neighbor_mode == 'shuffle':
-            if self.args.mask_mode != 'none' or self.competence_active:
-                raise NotImplementedError("--neighbor-mode shuffle is supported only for the full expert (mask_mode=none)")
-            similarity = text_similarity  # weights remain the original text-cosine top-k weights
         else:
             raise ValueError("Unknown neighbor_mode: {}".format(neighbor_mode))
         neighbor_weight_source = getattr(self.args, 'neighbor_weight_source', 'selected')
         if neighbor_weight_source not in ('selected', 'text'):
             raise ValueError("Unknown neighbor_weight_source: {}".format(neighbor_weight_source))
-        if neighbor_mode in ('text', 'shuffle') and neighbor_weight_source == 'text':
-            # no-op: the text weight vector is also the baseline weight in these modes
+        if neighbor_mode == 'text' and neighbor_weight_source == 'text':
+            # no-op: in text mode both choices use text cosine
             neighbor_weight_source = 'selected'
         self.neighbor_similarity = similarity
 
@@ -211,47 +170,11 @@ class Trainer:
             topk_values, topk_indices = topk_excluding_self(similarity, self.args.topk)
             if neighbor_weight_source == 'text':
                 topk_values = text_similarity.gather(1, topk_indices)
-            neighbor_source = semantic_embeddings
-            if neighbor_mode == 'shuffle':
-                # Random-neighbor control. Keep each class's original top-k weights
-                # and the norm of the neighbor feature it replaces; change only
-                # which class supplies the neighbour. Avoid the original top-k
-                # and the class itself when sampling, so the control truly differs
-                # from the semantic-neighbor baseline.
-                original_topk_indices = topk_indices.detach().cpu().numpy()
-                rng = np.random.default_rng(int(getattr(self.args, 'shuffle_neighbor_seed', 0)))
-                shuffled = np.empty_like(original_topk_indices)
-                num_classes = semantic_embeddings.shape[0]
-                for class_i in range(num_classes):
-                    excluded = set(original_topk_indices[class_i].tolist()) | {class_i}
-                    pool = np.array([c for c in range(num_classes) if c not in excluded], dtype=np.int64)
-                    if self.args.topk > len(pool):
-                        raise ValueError("topk={} is too large for random-neighbor control with {} classes".format(
-                            self.args.topk, num_classes
-                        ))
-                    shuffled[class_i] = rng.choice(pool, size=self.args.topk, replace=False)
-                shuffled_indices = torch.as_tensor(shuffled, dtype=torch.long, device=semantic_embeddings.device)
-                original_features = semantic_embeddings[topk_indices]  # (C, k, token, dim)
-                random_features = semantic_embeddings[shuffled_indices]  # (C, k, token, dim)
-                original_norm = original_features.flatten(start_dim=2).norm(dim=-1)  # (C, k)
-                random_norm = random_features.flatten(start_dim=2).norm(dim=-1)  # (C, k)
-                norm_scale = original_norm / (random_norm + 1e-8)
-                neighbor_source = random_features * norm_scale.unsqueeze(-1).unsqueeze(-1)
-                self.original_text_topk_indices = topk_indices.detach().cpu()
-                topk_indices = shuffled_indices
-                self.shuffle_neighbor_indices = shuffled_indices.detach().cpu()
-                self.logger.info(
-                    "Neighbor source: random-neighbor control (seed={}, original text weights kept, "
-                    "feature norms matched, sampled outside original top-k).".format(
-                        getattr(self.args, 'shuffle_neighbor_seed', 0)
-                    )
-                )
             self.topk_similarity_indices = topk_indices
             self.topk_similarity_values = topk_values
             neighbor_part = torch.zeros_like(semantic_embeddings)
             for j in range(self.args.topk):
-                neighbor_feature = neighbor_source[:, j] if neighbor_source.dim() == 4 else neighbor_source[topk_indices[:, j]]
-                neighbor_part += (self.args.mixed_weights / self.args.topk) * topk_values[:, j].view(-1, 1, 1) * neighbor_feature
+                neighbor_part += (self.args.mixed_weights / self.args.topk) * topk_values[:, j].view(-1, 1, 1) * semantic_embeddings[topk_indices[:, j]]
             self.attuned_semantics = semantic_embeddings + neighbor_part
         if neighbor_mode == 'atom':
             text_masked = text_similarity.clone()
@@ -268,24 +191,13 @@ class Trainer:
     def train_learning_phase(self):
         ###### ---- Phase 1: Neighbor-aware Semantic Learning ---- #####
         avg_loss, avg_mu, avg_logvar, avg_recon = 0., 0., 0., 0.
-        avg_cluster_mu, avg_cluster_logvar = 0., 0.
         for nb_iter in range(1, self.args.align_iter+ 1):
             gt_motion, label_idx, _, _,  _ = next(self.train_loader_iter)
             gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
             label_idx = label_idx.cuda() # (bs, )
             true_label_array = torch.tensor([self.train_label_dict[l.item()] for l in label_idx]).cuda()
             # train
-            cluster_kwargs = {}
-            if self.cluster_enabled:
-                cluster_kwargs = dict(
-                    cluster_prototypes=self.cluster_prototypes,
-                    class_to_cluster=self.class_to_cluster,
-                    cluster_align_weight=self.args.cluster_align_weight,
-                )
-            metrics = self.mapping_model.forward_phase1(
-                gt_motion, self.attuned_semantics, self.train_classes,
-                torch.argmax(true_label_array, dim=1), **cluster_kwargs
-            )  # (bs, 2, 16, 512)
+            metrics = self.mapping_model.forward_phase1(gt_motion, self.attuned_semantics, self.train_classes, torch.argmax(true_label_array, dim=1))  # (bs, 2, 16, 512)
             # Combined loss
             loss = metrics['loss']
             loss_mu = metrics['loss_mu']
@@ -298,9 +210,6 @@ class Trainer:
             avg_mu += loss_mu.item()
             avg_logvar += loss_logvar.item()
             avg_recon += loss_recon.item()
-            if self.cluster_enabled:
-                avg_cluster_mu += metrics['loss_cluster_mu'].item()
-                avg_cluster_logvar += metrics['loss_cluster_logvar'].item()
             # print
             if nb_iter % self.args.print_iter ==  0 :
                 avg_loss /= self.args.print_iter
@@ -308,14 +217,6 @@ class Trainer:
                 avg_logvar /= self.args.print_iter
                 avg_recon /= self.args.print_iter
                 self.logger.info(f"Train Phase 1. Iter {nb_iter} : Loss. {avg_loss:.5f} \t Loss_mu. {avg_mu:.5f} \t Loss_logvar. {avg_logvar:.5f} \t Loss_Recon. {avg_recon:.5f}")
-                if self.cluster_enabled:
-                    avg_cluster_mu /= self.args.print_iter
-                    avg_cluster_logvar /= self.args.print_iter
-                    self.logger.info(
-                        f"Train Phase 1 cluster coarse. Iter {nb_iter} : Loss_cluster_mu. {avg_cluster_mu:.5f} "
-                        f"\t Loss_cluster_logvar. {avg_cluster_logvar:.5f}"
-                    )
-                    avg_cluster_mu, avg_cluster_logvar = 0., 0.
                 avg_loss, avg_mu, avg_logvar, avg_recon = 0., 0., 0., 0.
         self.logger.info(f'Phase 1: Neighbor-aware Semantic Learning Done.')
 
@@ -323,7 +224,6 @@ class Trainer:
     def train_deciding_phase(self):
         ###### ---- Phase 2: Open-form Flow Deciding ---- #####
         avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
-        avg_cluster_margin = 0.
         for nb_iter in range(self.args.align_iter+ 1, self.args.total_iter+ 1):
             gt_motion, label_idx, gt_motion_contrastive, label_idx_contrastive, _ = next(self.train_loader_iter)
             gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
@@ -333,19 +233,7 @@ class Trainer:
             true_label_array = torch.tensor([self.train_label_dict[l.item()] for l in label_idx]).cuda()
             true_label_array_contrastive = torch.tensor([self.train_label_dict[l.item()] for l in label_idx_contrastive]).cuda()
             # train
-            margin_kwargs = {}
-            if self.cluster_enabled:
-                margin_kwargs = dict(
-                    cluster_members=self.cluster_members,
-                    class_to_cluster=self.class_to_cluster,
-                    cluster_margin_weight=self.args.cluster_margin_weight,
-                    cluster_margin=self.args.cluster_margin,
-                )
-            metrics = self.mapping_model.forward_phase2(
-                gt_motion, gt_motion_contrastive,
-                torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1),
-                self.train_classes, self.attuned_semantics, **margin_kwargs,
-            )
+            metrics = self.mapping_model.forward_phase2(gt_motion, gt_motion_contrastive, torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1), self.train_classes, self.attuned_semantics)
             # Combined loss
             loss = metrics['loss']
             loss_fm = metrics['loss_flow_matching']
@@ -356,18 +244,12 @@ class Trainer:
             avg_loss += loss.item()
             avg_fm += loss_fm.item()
             avg_fm_con += loss_fm_con.item()
-            if self.cluster_enabled:
-                avg_cluster_margin += metrics['loss_cluster_margin'].item()
             # print
             if nb_iter % self.args.print_iter ==  0 :
                 avg_loss /= self.args.print_iter
                 avg_fm /= self.args.print_iter
                 avg_fm_con /= self.args.print_iter
                 self.logger.info(f"Train Phase 3. Iter {nb_iter} : Loss. {avg_loss:.5f} \t Loss FM. {avg_fm:.5f} \t Loss FM Con. {avg_fm_con:.5f}")
-                if self.cluster_enabled:
-                    avg_cluster_margin /= self.args.print_iter
-                    self.logger.info(f"Train Phase 3 cluster margin. Iter {nb_iter} : Loss_cluster_margin. {avg_cluster_margin:.5f}")
-                    avg_cluster_margin = 0.
                 avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
 
             # test

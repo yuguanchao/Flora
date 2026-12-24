@@ -209,8 +209,7 @@ class MappingNet(nn.Module):
         return skeleton_embedding, semantics_embedding  # b token 256, b token 768*2
     
     
-    def forward_phase1(self, skeleton_data, attuned_semantics, seen_classes, label_idx,
-                       cluster_prototypes=None, class_to_cluster=None, cluster_align_weight=0.0):
+    def forward_phase1(self, skeleton_data, attuned_semantics, seen_classes, label_idx):
         # freeze Flow Matching model
         for p in self.velocity_predictor.parameters():
             p.requires_grad = False
@@ -237,94 +236,17 @@ class MappingNet(nn.Module):
         recon_loss_s2t = F.mse_loss(self.semantic_decoder(z1_ske), semantics_embedding, reduction='mean')  # MSE loss for skeleton to text
         recon_loss_t2s = F.mse_loss(self.motion_decoder(z0_text), skeleton_embedding, reduction='mean')  # MSE loss for text to skeleton
         loss_recon = (recon_loss_s2s + recon_loss_t2t + recon_loss_s2t + recon_loss_t2s) / 4  # average MSE loss
-        loss_cluster_mu = mu_ske.new_zeros(())
-        loss_cluster_logvar = mu_ske.new_zeros(())
-        if cluster_prototypes is not None and class_to_cluster is not None and cluster_align_weight > 0:
-            # Coarse target only: this never changes the raw per-class anchors
-            # used by the fine alignment above.
-            raw_classes = torch.as_tensor(seen_classes, dtype=torch.long, device=label_idx.device)[label_idx]
-            cluster_ids = class_to_cluster.to(label_idx.device)[raw_classes]
-            cluster_embedding = cluster_prototypes.to(mu_ske.device)[cluster_ids]
-            _, mu_cluster, log_var_cluster = self.semantic_encoder(cluster_embedding)
-            loss_cluster_mu = F.mse_loss(mu_cluster, mu_ske, reduction='mean')
-            loss_cluster_logvar = F.mse_loss(log_var_cluster, log_var_ske, reduction='mean')
         # total loss
-        total_loss = (
-            loss_recon
-            + self.args.lambda_align * (loss_mu + loss_log_var)
-            + cluster_align_weight * (loss_cluster_mu + loss_cluster_logvar)
-        )
+        total_loss = loss_recon + self.args.lambda_align * (loss_mu + loss_log_var)
         
         return {
             'loss': total_loss,
             'loss_mu': loss_mu,
             'loss_log_var': loss_log_var,
             'loss_recon': loss_recon,
-            'loss_cluster_mu': loss_cluster_mu,
-            'loss_cluster_logvar': loss_cluster_logvar,
         }         
     
-    def _cluster_flow_margin_loss(self, z1_ske, attuned_semantics, seen_classes, label_idx,
-                                  class_to_cluster, cluster_members, gamma):
-        """Within-cluster relative margin on the *inference-time* flow error.
-
-        For a training sample with raw class A in cluster C, compare its flow
-        error e_A with every other class B in C and require
-        (e_B - e_A) / (e_A + e_B) >= gamma.  Only the trainable velocity
-        predictor receives gradients; the frozen encoders are not modified.
-        """
-        device = z1_ske.device
-        batch_size = z1_ske.shape[0]
-        raw_classes = torch.as_tensor(seen_classes, dtype=torch.long, device=device)[label_idx]
-        # Same fixed-step, token-averaged error as predict_zsl/predict_gzsl.
-        z0_all, _, _ = self.semantic_encoder(attuned_semantics)
-        pair_sample = []
-        pair_candidate = []
-        for sample_i in range(batch_size):
-            raw_class = int(raw_classes[sample_i].item())
-            cluster_i = int(class_to_cluster[raw_class].item())
-            members = cluster_members[cluster_i]
-            pair_sample.extend([sample_i] * len(members))
-            pair_candidate.extend(members)
-        if not pair_candidate:
-            return z1_ske.new_zeros(())
-        sample_idx = torch.tensor(pair_sample, dtype=torch.long, device=device)
-        candidate_idx = torch.tensor(pair_candidate, dtype=torch.long, device=device)
-        z1_pair = z1_ske.index_select(0, sample_idx)
-        z0_pair = z0_all.index_select(0, candidate_idx)
-        timestep = torch.full(
-            (len(pair_sample),), float(self.args.step_ratio), device=device, dtype=z1_ske.dtype
-        )
-        z_time = self.psi(timestep, z0_pair, z1_pair)
-        pred_velocity = self.velocity_predictor(z_time, timestep)
-        target_velocity = self.Dt_psi(timestep, z0_pair, z1_pair)
-        pair_error = F.mse_loss(pred_velocity, target_velocity, reduction='none').mean(dim=2).mean(dim=1)
-
-        positive_mask = candidate_idx == raw_classes.index_select(0, sample_idx)
-        positives_per_sample = torch.zeros(batch_size, dtype=torch.long, device=device)
-        positives_per_sample.scatter_add_(0, sample_idx[positive_mask], torch.ones_like(sample_idx[positive_mask]))
-        if not bool(torch.all(positives_per_sample == 1)):
-            raise RuntimeError("Each training sample must have exactly one positive class in its cluster")
-        positive_error = pair_error[positive_mask]  # one per sample, in sample order
-
-        competitor_mask = ~positive_mask
-        if not bool(competitor_mask.any()):
-            return z1_ske.new_zeros(())
-        comp_idx = sample_idx[competitor_mask]
-        comp_error = pair_error[competitor_mask]
-        comp_positive_error = positive_error[comp_idx]
-        relative_gap = (comp_error - comp_positive_error) / (
-            comp_error + comp_positive_error + 1e-8
-        )
-        hinge = F.relu(gamma - relative_gap)
-        per_sample_sum = torch.zeros(batch_size, dtype=hinge.dtype, device=device)
-        per_sample_sum.scatter_add_(0, comp_idx, hinge)
-        competitor_count = torch.zeros(batch_size, dtype=hinge.dtype, device=device)
-        competitor_count.scatter_add_(0, comp_idx, torch.ones_like(hinge))
-        return (per_sample_sum / competitor_count.clamp_min(1.0)).mean()
-
-    def forward_phase2(self, skeleton_data, skeleton_data_contraastive, label_idx, label_idx_contrastive, seen_classes, attuned_semantics,
-                       cluster_members=None, class_to_cluster=None, cluster_margin_weight=0.0, cluster_margin=0.0):
+    def forward_phase2(self, skeleton_data, skeleton_data_contraastive, label_idx, label_idx_contrastive, seen_classes, attuned_semantics):
         # freeze Flow Matching model
         for p in self.velocity_predictor.parameters():
             p.requires_grad = True
@@ -354,24 +276,13 @@ class MappingNet(nn.Module):
         # flow matching -- contrastive learning
         target_velocity_contrastive = self.Dt_psi(time_steps, z0_text_contrastive, z1_ske_contrastive)
         flow_matching_loss_contrastive = F.mse_loss(pred_velocity, target_velocity_contrastive, reduction='mean')  # flow matching loss
-        loss_cluster_margin = flow_matching_loss.new_zeros(())
-        if cluster_members is not None and class_to_cluster is not None and cluster_margin_weight > 0:
-            loss_cluster_margin = self._cluster_flow_margin_loss(
-                z1_ske, attuned_semantics, seen_classes, label_idx,
-                class_to_cluster, cluster_members, cluster_margin,
-            )
         # total loss
-        total_loss = (
-            flow_matching_loss
-            - self.args.lambda_cfm * flow_matching_loss_contrastive
-            + cluster_margin_weight * loss_cluster_margin
-        )  # total loss
+        total_loss = flow_matching_loss - self.args.lambda_cfm * flow_matching_loss_contrastive # total loss
 
         return {
             'loss': total_loss,
             'loss_flow_matching': flow_matching_loss,
             'loss_flow_matching_contrastive': flow_matching_loss_contrastive,
-            'loss_cluster_margin': loss_cluster_margin,
         }  
 
     
@@ -455,6 +366,8 @@ class MappingNet(nn.Module):
             'predictions_idx': predictions_idx,  # B, 
             'mse_error': raw_mse_error,  # [B, C_all], columns follow raw class id 0..59
         }
+
+
 
 
 
