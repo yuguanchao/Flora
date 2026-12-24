@@ -167,7 +167,18 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
 ```
 
 训练完会得到全 3291 行的 6 列误差矩阵（classes=`[5,15,42,56,58,59]`）。
-多专家 lattice 路由/校准脚本将在看到它的分数分布后接入，当前还没有把第三专家用于最终决策。
+得到它和 full、upper 的 seed1 分数后，可跑三专家 competence-lattice 探索脚本：
+
+```bash
+python tools/evaluate_competence_lattice.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --upper output/robust_comp/ntu60_unseen12_upper_only/zsl_scores.npz \
+  --arm output/lattice_seed1/missing_one_arm/zsl_scores.npz \
+  --json output/lattice_seed1/lattice_sweep.json
+```
+
+它先检查 full top1/top2 两个候选是否都在 upper/arm 的 competence 里，再按相对 margin 选合格专家。
+当前是 raw relative margin，还没做 accuracy calibration，阈值扫描是探索性的；最终协议要先校准再在新 seed/验证折确认。
 
 ## 4. 数据和运行环境
 

@@ -389,6 +389,9 @@ seed 2、seed 3 都**重新训练了 full 和 upper**，不是复用 seed 1 的 
   upper 能判的类不交给它。后续要按 per-class audit 调整。
 - `ROBUST_PARTS.md`：补 `missing_one_arm` 训练命令和说明。
 - `WORKLOG.md`：本节及上一节 seed2/3 结果记录（还没 push）。
+- `tools/evaluate_competence_lattice.py`：三专家种子 1 探索诊断。只允许 full top1/top2 都在某专家候选集里的
+  pair 进入该专家；报告 coverage、standalone/pair accuracy、always-use fixes/breaks，并对 full relative margin τ
+  扫描“取合格专家中相对 margin 最大者”的路由。**raw relative margin 尚未做准确率校准**，阈值扫描仅供找信号。
 
 ### 本地验证
 
@@ -410,6 +413,15 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
   --out-dir output/lattice_seed1/missing_one_arm
 ```
 
-得到分数后再做 competence-lattice 路由：对 full top1/top2 检查每个专家是否合格
-（候选两类都要在其 classes 中），按各专家校准后的相对 margin 选择；没有合格专家回退 full。
-目前**尚未实现最终路由/校准脚本，也尚未把它用于结果**；不要提前称有提升。
+得到分数后跑：
+
+```bash
+python tools/evaluate_competence_lattice.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --upper output/robust_comp/ntu60_unseen12_upper_only/zsl_scores.npz \
+  --arm output/lattice_seed1/missing_one_arm/zsl_scores.npz \
+  --json output/lattice_seed1/lattice_sweep.json
+```
+
+它按 full top1/top2 的候选类别资格路由并给 raw-margin 探索扫描；**准确率校准尚未做，阈值扫描仅供找信号**。
+不要提前称有提升。
