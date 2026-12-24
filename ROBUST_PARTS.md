@@ -248,6 +248,19 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
 默认 `--neighbor-mode text`，旧行为不变。这个实验只验证“atom 邻居是否能改善 Flora 的语义邻域”，
 不是再把多专家路由加回来。
 
+**首轮 atom 结果 53.42% vs baseline 65.48%（-12.06pp），强负。** 它同时改了邻居选择和邻居权重（atom
+Jaccard 的 top1 均值只有约0.54，4类没有共享 atom），所以还不能区分是“邻居选得差”还是“平滑被削弱”。
+为此新增控制开关 `--neighbor-weight-source text`：仍用 atom Jaccard **选邻居**，但权重用原始 text cosine
+在该邻居上的值，保持原 CLIP 邻域的权重尺度。控制实验：
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode none --neighbor-mode atom --neighbor-weight-source text --seed 1 \
+  --out-dir output/atom_neighbors/ntu60_unseen12_atom_select_text_weight
+```
+
+若这个控制版仍低于 65.48%，则 atom-neighbor 这条线停止。
+
 ### 第三专家 missing_one_arm 的第一版设定（探索）
 
 - `missing_one_arm`：每条样本随机遮左臂或右臂，在 `utils.init_seed(seed)` 后由 numpy RNG 决定；训练/测试都会这样遮。

@@ -130,6 +130,12 @@ class Trainer:
             similarity = text_similarity
         else:
             raise ValueError("Unknown neighbor_mode: {}".format(neighbor_mode))
+        neighbor_weight_source = getattr(self.args, 'neighbor_weight_source', 'selected')
+        if neighbor_weight_source not in ('selected', 'text'):
+            raise ValueError("Unknown neighbor_weight_source: {}".format(neighbor_weight_source))
+        if neighbor_mode == 'text' and neighbor_weight_source == 'text':
+            # no-op: in text mode both choices use text cosine
+            neighbor_weight_source = 'selected'
         self.neighbor_similarity = similarity
 
         def topk_excluding_self(sim, k):
@@ -150,6 +156,8 @@ class Trainer:
             if k >= len(allowed_ids):
                 raise ValueError("topk={} must be smaller than competent class count {}".format(k, len(allowed_ids)))
             topk_values, topk_indices = topk_excluding_self(scoped_similarity, k)
+            if neighbor_weight_source == 'text':
+                topk_values = text_similarity[allowed][:, allowed].gather(1, topk_indices)
             attuned_scoped = scoped_embeddings.clone()
             neighbor_part = torch.zeros_like(scoped_embeddings)
             for j in range(k):
@@ -160,6 +168,8 @@ class Trainer:
         else:
             # Original Flora neighbor-aware semantics over all 60 classes.
             topk_values, topk_indices = topk_excluding_self(similarity, self.args.topk)
+            if neighbor_weight_source == 'text':
+                topk_values = text_similarity.gather(1, topk_indices)
             self.topk_similarity_indices = topk_indices
             self.topk_similarity_values = topk_values
             neighbor_part = torch.zeros_like(semantic_embeddings)
@@ -175,6 +185,7 @@ class Trainer:
             atom_top1 = atom_masked.argmax(dim=1)
             changed = int((text_top1 != atom_top1).sum().item())
             self.logger.info("Atom neighbors differ from text top-1 for {}/{} classes.".format(changed, len(atom_top1)))
+            self.logger.info("Neighbor weight source: {}.".format(neighbor_weight_source))
         self.logger.info(f'Attuned Semantics Successfully.')
 
     def train_learning_phase(self):

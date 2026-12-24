@@ -633,3 +633,27 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
 
 若 atom neighbor 的 Best ZSL 不高于 baseline 65.48%，这条不立项；若高于，再做 per-class 邻居改变分析和
 shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先做运动学一致性审计（手工 atom 是探索版）。
+
+---
+
+## 2026-12-24｜294d904 之后｜atom-neighbor full seed1 结果：53.42%（大负）
+
+- 运行：`main.py ... --mask-mode none --neighbor-mode atom --seed 1`
+  （NTU-60 48/12）；日志中 atom 模式启用（`Atom neighbors differ from text top-1 for 38/60 classes`）。
+- **Best ZSL = 53.42%**，baseline text-neighbor full = **65.48%**，下降 **-12.06pp**。
+- 这是一个强负结果：**直接用手工 atom Jaccard 替换原 CLIP cosine 邻居与权重，显著破坏 Flora**。
+- 但不能把它当成对“atom 邻居选择”的干净判决，因为本实现同时改变了两件事：
+  1. 邻居从 CLIP cosine top1 换成 atom Jaccard top1（38/60 类 top1 邻居变了，4 类无共享 atom）；
+  2. 邻居加权系数从 text cosine 值换成 atom Jaccard（top1 平均只有约 0.54，且有 0 行），因此平滑强度也大幅下降，
+     可能主要是“邻域消息被削弱/丢失”，而不是 atom 邻居本身好坏。
+- 如果还想挽救，需要做**对照解耦**：保持原 text cosine 的权重值/尺度，只换用 atom top1 选邻居；或把 atom 权重
+  标定到与 text cosine 相同均值。若两种控制版本仍低于65.48%，则这条 atom-neighbor 改造停止，不再加 atom loss。
+- 当前只做记录；不建议直接扩大 atom 词表后反复试到涨为止（容易变成 test-set 调参）。
+
+### 后续控制（待提交）
+
+- 新增 `options.py --neighbor-weight-source {selected,text}`（默认 selected，旧行为不变）。
+- `trainer.py` 当 atom 选邻居且 `--neighbor-weight-source text` 时，top-k 索引仍来自 atom Jaccard，
+  但邻居权重改用原始 CLIP `text_similarity` 在该邻居上的值；用来把“邻居选择”和“权重尺度”拆开。
+  text 模式下该开关 no-op。
+- 控制训练命令与结果待补：`output/atom_neighbors/ntu60_unseen12_atom_select_text_weight`。

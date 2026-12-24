@@ -72,6 +72,9 @@ def get_args_parser():
                              "'atom' = Jaccard overlap of hand-annotated motion-atom sets")
     parser.add_argument('--atom-path', type=str, default='semantics/ntu60_atoms.json',
                         help='JSON with per-class atom sets for --neighbor-mode atom')
+    parser.add_argument('--neighbor-weight-source', type=str, default='selected', choices=['selected', 'text'],
+                        help="weight for the chosen neighbor: 'selected' = its neighbor-mode similarity; "
+                             "'text' = original text cosine at the atom-selected neighbor (selection-only control)")
 
     # test
     parser.add_argument('--step-ratio', type=float, default=0.5, help='ratio of steps for testing')
