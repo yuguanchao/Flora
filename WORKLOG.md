@@ -1,0 +1,322 @@
+# Flora 多专家实验工作日志
+
+本文件记录本项目从零开始做了什么、为什么这样做、每一步的结果和坑。
+维护约定：**每次 push 前都在下面追加一条对应 commit 的记录**，写清日期、commit、改动、
+验证方式和实验结论；作废的结果必须保留“已作废”标记，避免以后误引用。
+
+仓库：`C:\Users\86157\flora\Flora`（服务器：`~/Students/yuguanchao/flora1`）
+
+- 分支：`exp/part-experts`
+- 远端：`origin = https://github.com/yuguanchao/Flora.git`（自己的 Fork）
+- 上游：`upstream = cseeyangchen/Flora`（原作者仓库，未改动）
+- 基线与 seed：NTU-60 xsub 48/12，raw 300 帧 × 25 关节 × 2，ZSL，seed=1 是主实验 seed。
+- 大文件不入库：CLIP、Shift-GCN 权重、`data/ntu60/NTU60_CS.npz`、`skeleton_features/` 都被 `.gitignore` 忽略。
+
+---
+
+## 2026-12-23｜723c9cc｜第一阶段：raw 部位 mask + 两专家 pilot + 重排工具
+
+### 目标
+
+验证「给骨架做缺部位专家」是否可行。第一轮不铺开六种缺部位，只训练两个独立 Flora：
+
+1. `full`：完整骨架，`mask_mode=none`；
+2. `upper_only`：只保留上半身。
+
+每个专家都是独立的 Flora（VAE/flow 结构不动），分别保存最好 epoch 的权重和逐样本逐类误差矩阵，
+再用完整专家 full 的 top-k 候选交给上半身专家重排。
+
+### 数据和权重准备（本地 Windows）
+
+- NTU-60 原始 `.skeleton` 经过 `get_raw_skes_data.py`、`get_raw_denoised_data.py`、
+  `seq_transformation.py` 三步生成 `data/ntu60/NTU60_CS.npz`（约 9.51GiB）：
+  `x_train=(40091,300,150)`、`x_test=(16487,300,150)`，`y_train/y_test` 为 60 类 one-hot。
+- 和官方 `star_features/ntu60_xsub_seen48_unseen12.npz` 核对过：标签/样本顺序一致；
+  raw + 官方 Shift-GCN 权重提取的特征和官方特征余弦约 0.98–0.99。
+- `clip-vit-large-patch14-336/`：本地 CLIP ViT-L/14@336 权重（`pytorch_model.bin` 约 1.71GB）。
+- `pretrain_skeleton/save_models/ntu60_ShiftGCN_xsub_seen48_unseen12.pt`（3.67MB）已从官方
+  checkpoint 包里找到。
+- `skeleton_features/`（35 个官方 npz）只用于 baseline/smoke，不用于 masked 实验。
+- 服务器上旧 `Flora` 的 CLIP、数据是现成的，新 `flora1` 通过绝对路径软链接复用：
+  - `ln -sfn ../Flora/clip_model clip-vit-large-patch14-336` 不适用时会断，数据 NPZ 要用绝对路径；
+  - 修过后 `data/ntu60/NTU60_CS.npz` 的 `ls -lhL` 必须能真正解析到 9.6G 文件。
+
+### 这一版改了什么
+
+- `feeders/part_masks.py`（新）：定义 NTU mask 集合：
+  - `none`：不变；
+  - `upper_only`：置零 `[12..19]`（髋、膝、踝、脚）；
+  - `missing_left_arm`：`[4,5,6,7,21,22]`；
+  - `missing_right_arm`：`[8,9,10,11,23,24]`；
+  - `missing_left_leg`：`[12,13,14,15]`；
+  - `missing_right_leg`：`[16,17,18,19]`；
+  - `missing_upper_body`：`[1..11,20..24]`。
+- `feeders/feeder_ntu.py`：加 `mask_mode`，在 raw reshape 后按部位置零；
+  `use_features=True` 且 mask 非 none 会报错（256 维全局特征没有关节坐标）。
+- `options.py` / `utils/utils.py`：新增并透传 `--mask-mode`。
+- `models/fm.py`：`predict_zsl` / `predict_gzsl` 额外返回 `mse_error`（逐样本逐类速度误差）；
+  `use_features=True` 时不加载 ShiftGCN；VAE 结构未改。
+- `trainer.py`：ZSL/GZSL 达最好指标时保存：
+  - `best_zsl.pt` / `best_gzsl.pt`：只含可训练结构
+    `semantic_encoder / motion_encoder / motion_decoder / semantic_decoder / velocity_predictor`；
+  - `zsl_scores.npz` / `gzsl_scores.npz`：`error [N,12]`（ZSL）或 `[N,60]`（GZSL 原始类序），
+    还有 `label`、`classes`、`accuracy`、`iteration`、`index`。
+- `tools/evaluate_rerank.py`（新）：读两份 `zsl_scores.npz`，报告
+  `full_zsl_acc`、`expert_zsl_acc`、`full_recall_at_k`、`rerank_acc`、
+  `conditional_acc_given_recalled`。初版只支持双方相同 12 类。
+- `tools/run_ntu60_pilot.py`（新）：一条命令顺序训练 full→upper_only→evaluate（默认 batch64）。
+- `configs/robust/ntu60_xsub_unseen12_raw.yaml`（新）：raw 配置，
+  `use_features: False`、`data_path: data/ntu60/NTU60_CS.npz`、`setting: ZSL`、`num_worker: 0`、`seed: 1`。
+- `models/shiftgcn/torch_shift.py`（新）+ `shiftgcn.py` try/except：没有编译好的 `shift_cuda` 时用纯 PyTorch
+  `grid_sample` 等价 Shift 回退，state_dict 兼容。
+- `data/ntu60/get_raw_skes_data.py` / `seq_transformation.py`：修 `np.int`/`np.string_`；
+  预处理改分盘流式只生成 `NTU60_CS.npz`，避免 16GB 机器一次复制撑爆。
+- `.gitignore`、`README.md`、`ROBUST_PARTS.md`：忽略大资产，写中文命令说明。
+
+### 这一阶段验证
+
+- 所有 Python 文件 `py_compile` 通过；
+- 官方预提取特征 2 轮 smoke 正常保存 artifacts；
+- raw `none` 2 轮 smoke：exit 0，约 8.39%，保存 `best_zsl.pt` / `zsl_scores.npz`；
+- raw `upper_only` 2 轮 smoke：exit 0，约 8.42%；
+- 两份 smoke scores 跑 `evaluate_rerank.py` 成功；smoke 输出已清理。
+- 正式 1200 轮当时尚未在本地跑。
+
+### 服务器环境踩坑记录
+
+- 服务器：`ubuntu@hh-server`，双 RTX 3090 24GB，Python 环境 `/home/ubuntu/miniconda3/envs/flora1`，
+  Python 3.10。旧 `Flora` 保留，新代码在 `~/Students/yuguanchao/flora1`。
+- 服务器旧 `Flora/data/ntu60/NTU60_CS.npz` 可直接复用；最开始相对软链接写错成断链，改成绝对路径后正常。
+- 第一次 smoke 报 `CLIPTextModel requires PyTorch`：真正原因不是没装 torch，而是
+  `transformers 5.20.2 要求 torch>=2.6`，环境里是 `torch 2.5.1+cu121`。
+  解决：在 `flora1` 里 `pip install "transformers==4.46.3"`，之后
+  `torch_available=True`，smoke 通过（最佳 8.87%，只训 2 轮纯随机，不具意义）。
+- **必须确认 conda 环境**：有新 tmux/终端默认 `(base)`，在其中 `python main.py` 会报
+  `No module named 'yaml'`，因为它用的是 `/home/ubuntu/miniconda3/bin/python`。
+  每次运行前先 `conda activate flora1`，看到提示符 `(flora1)` 且 `which python` 指向
+  `/home/ubuntu/miniconda3/envs/flora1/bin/python`。
+
+### 第一轮结果（seed 1，正式，1200 轮）
+
+| 专家/策略 | ZSL 准确率 |
+|---|---:|
+| 只用 full（完整骨架） | **65.48%** |
+| 只用 upper_only（上半身，全部 48 seen 类训练，12 unseen 类评估） | 61.38% |
+| full top-2 → upper 重排 | 63.38% |
+| full top-3 → upper 重排 | 62.02% |
+| full top-5 → upper 重排 | 61.68% |
+| full top-8 → upper 重排 | 61.41% |
+| full top-12 → upper 重排 | 61.38% |
+
+- full 错 1136 个；upper 修正 98 个；upper 破坏 233 个；净少对 135 个（约 -4.1pp）。
+- full top-k 召回不低：k=2 79.06%，k=5 97.39%，说明不是候选没召回真类，而是 upper 排序更弱。
+- 结论：**直接无条件 top-k 硬重排为负结果**。上半身专家被强迫去拟合走路、踢腿等下半身动作，
+  可能是原因之一。不能继续扩六专家，先想能不能限制它的责任范围。
+
+---
+
+## 2026-12-24｜447985e｜第二阶段：competence-filtered upper 专家
+
+### 动机
+
+如果只让 upper 专家判它看得见的类别，只在这些类上用它的误差修改 full；看不见的类完全交回 full。
+这比“上半身专家对所有 action 负责”的硬重排更合理。
+
+### 标签划分规则
+
+- 从 `semantics/ntu60.csv` 的 motion caption 看每个动作**必需的最小身体部位集** `R_c`，
+  专家可见部位 `V_M` 满足 `R_c ⊆ V_M` 才算有资格；看不清的/含糊的一律 full-only。
+- 不改原始文本句子，只选类：专家只拿有资格的类的文本训练和对齐。
+- upper 专家可见 `{head, torso, left_arm, right_arm}`，需要脚/腿/膝/髋/全身的类踢出。
+- 新增 `semantics/ntu60_competence.json`：`upper_only` 有 45 个合格类（0-based id）：
+  `[0,1,2,3,4,6,9,10,11,12,13,14,17,18,19,20,21,22,27,28,29,30,31,32,33,34,35,36,37,38,39,40,43,44,45,46,47,48,49,51,52,53,54,55,57]`。
+  在 NTU-60 48/12 切分下，其中 **39 个 seen 类**用于训练，**6 个 unseen 类**用于 upper 候选：
+  `[3, 9, 12, 40, 47, 51]`，即 1-based 的 A4 brush hair、A10 clapping、A13 tear up paper、
+  A41 sneeze/cough、A48 nausea/vomiting、A52 pushing。
+- 其他 mask（missing_left_arm 等）暂时无 competence 条目，仍回退全类训练。原因：
+  NTU 文本只写 hand/foot 不区分左右；侧别必需信息要另做（见后文待办）。
+
+### 这版改了什么
+
+- `utils/competence.py`（新）：读取 competence JSON，校验 id/重复/空列表；mask 无条目返回 None（向后兼容）。
+- `semantics/ntu60_competence.json`（新）：45 个 upper-competent 类及说明。
+- `options.py`：新增 `--competence-path`；默认配置写入 `competence_path: semantics/ntu60_competence.json`。
+- `feeders/feeder_ntu.py`：加 `allowed_classes` 过滤；先为新数据记录 `original_index` 以便对齐。
+- `trainer.py`：
+  - `_prepare_expert_competence()`：把 48 seen 筛成 39 个 `train_classes`，eval classes 筛成 6 个；
+    为重映射后的标签重建 one-hot；`competence_active` 且 GZSL 暂不支持（抛 NotImplemented）；
+  - `load_prototypes()`：active 时语义邻居只在 `train_classes ∪ eval_unseen_classes`（45 个）内构建，
+    不再借用无资格类的文本邻域；
+  - 训练 phase1/2 传 `self.train_classes`；ZSL eval 传 `self.eval_unseen_classes`。
+- `tools/evaluate_rerank.py`：适配 expert 类别数小于 full 的情况。
+- `tools/run_ntu60_pilot.py`：默认输出改到新的 `output/robust_comp/`，不覆盖旧 `output/robust/`；
+  加 `--report`；文档给了 `--skip-full --full-out output/robust/ntu60_unseen12_full` 复用旧 full。
+- `README.md`、`ROBUST_PARTS.md`：同步说明。
+
+### ⚠️ 第一版 competence 报告作废（评估泄漏）
+
+第一次 competence 结果曾在 stdout 显示 66.79%（k=2），并且能跑出专家子集上
+full 70.01% vs expert 72.14%（1644 个样本）等诊断。**这些数字作废，不能在任何地方引用为结果。**
+
+泄漏原因：
+
+1. `trainer.load_data()` 给 `test_zsl` 也传了 `allowed_classes`，Feeder 按**真值类别**把测试集过滤成
+   1644 行（只保留真值属于 upper 的 6 个合格类的样本）；
+2. `evaluate_rerank.py` 因此只有这 1644 行的 expert 分数，对其它 1647 行无法重排，只能回退 full；
+   实际门控用了 **ground-truth 真值类别**决定是否启用 expert，而真实推理不可能知道真值。
+3. 结果是专家只在它“事后知道能帮上忙”的样本上行动，66.79% 是泄漏虚高。
+
+这个问题是评估代码的 bug，不是数据或运行环境问题。教训：**expert 可以对全部 3291 个测试样本打分，
+只能用预测候选（或模型自己的分数）做门控；真值只能用于最后算指标。**
+
+---
+
+## 2026-12-24｜5fe9be4｜修复评估泄漏
+
+### 改动
+
+- `trainer.py`：
+  - `test_zsl` 不再按 competence 过滤测试样本；upper 必须对**全部 3291 个** ZSL 测试样本输出 6 列误差；
+  - 保存 `label_class`：每个样本的真实 raw class id；`label` 只是本文件 classes 的列下标
+    （expert 对不合格真值填 -1）；`index` 对两种专家都覆盖 `0..3290`；
+  - 单独日志 `Iter n: ZSL Accuracy (competent subset, 1644/3291 samples)` 仅作诊断，
+    不用于门控；GZSL 仍不支持 competence。
+- `tools/evaluate_rerank.py` 重写为防泄漏版本：
+  - 强制 full/expert 行数相同且 index 都是 0..N-1；**旧的 1644 行 expert 分数文件直接报错拒绝**；
+  - 真值 `label_class` 只参与指标；主协议 `top1_gate` 只用 **full 预测的 top-1** 是否属于
+    expert 合格类来决定是否重排，不看真值；
+  - 输出 `rerank_acc`、`changed_predictions`、`net_correct_samples_vs_full`；
+    另给 `any_eligible` 诊断（只要 top-k 有合格候选就重排）。
+- `ROBUST_PARTS.md`：写明防泄漏协议和旧结果作废。
+
+### 修复后 seed 1 主结果
+
+full 基线仍是同一份 65.48%（旧 full 可以复用）。`top1_gate`（预注册主协议）：
+
+| k | full recall@k | rerank_acc | changed | net_gain |
+|---:|---:|---:|---:|---:|
+| 1 | 65.48% | 65.48% | 0 | 0 |
+| 2 | 79.06% | 64.97% | 181 | -17 |
+| 3 | 89.52% | 64.84% | 204 | -21 |
+| 5 | 97.39% | 64.75% | 213 | -24 |
+| 8 | 99.67% | 64.75% | 215 | -24 |
+| 12 | 100.00% | 64.75% | 215 | -24 |
+
+- 全部都 ≤ full；最好就是 k=1 不动。
+- 诊断 `any_eligible` 更差（k=2 rerank 54.33%，净 -367；k≥3 更低）。
+- 结论：**按 competence 的 top1 硬门控重排没有收益**；但注意这不是用户设想的“置信度门控”，
+  不能据此否定下一个实验。
+- 也再次提醒：`full recall@k` 不是最终准确率；`conditional_acc_given_recalled` 只是诊断。
+
+---
+
+## 2026-12-24｜af75a5f｜confidence-triggered 两候选仲裁（探索）
+
+### 用户的真实设想
+
+不是只要 full top1 属于 upper 就重排，而是：
+
+1. full 对 top-1/top-2 两个候选的分数很接近（**不自信**）时才问 upper；
+2. 这两个候选都必须是 upper 有资格的类（否则它对无资格类没分数，不能公平比较）；
+3. 比较两个专家对这两个候选的**相对间隔**：只有 upper 的间隔比 full 更大、且 upper 更偏向 full 的 top-2 时，
+   才改判为 top-2；否则保持 full。
+
+由于两个独立 VAE 的原始 MSE 尺度不可比，用相对间隔：
+
+```text
+margin_full  = (err_full(c2) - err_full(c1)) / (err_full(c2) + err_full(c1))
+margin_upper = (err_upper(c1) - err_upper(c2)) / (err_upper(c1) + err_upper(c2))
+触发改判: full margin <= tau 且 c1,c2 都合格 且 upper 偏好 c2 且 upper margin > full margin
+```
+
+### 改动与用法
+
+- 新增 `tools/evaluate_confidence_gate.py`：对现有 full/expert `zsl_scores.npz` 做 τ 扫描，不需要重训。
+- 更新 `ROBUST_PARTS.md` 记录公式和命令。
+- 运行命令：
+
+```bash
+python tools/evaluate_confidence_gate.py \
+  --full output/robust/ntu60_unseen12_full/zsl_scores.npz \
+  --expert output/robust_comp/ntu60_unseen12_upper_only/zsl_scores.npz \
+  --json output/robust_comp/ntu60_unseen12_confidence_sweep.json
+```
+
+### seed 1 结果（N=3291，full top1 65.48%，top2 recall 79.06%）
+
+- full 的 top1+top2 **都属于 upper 6 类**的样本：1305/3291 = 39.65%；
+- 其中 upper 更偏好 full top2 而不是 top1 的：181 个。
+
+| τ | uncertain_pair | upper 想改判 | 通过 margin 条件真正改判 | rerank_acc | 净增正确数 |
+|---:|---:|---:|---:|---:|---:|
+| 0.001 | 20 | 13 | 13 | 65.57% | +3 |
+| 0.004 | 66 | 29 | 28 | 65.63% | +5 |
+| **0.005** | **87** | **40** | **37** | **65.79%** | **+10** |
+| 0.008 | 131 | 62 | 55 | 65.54% | +2 |
+| 0.010 | 182 | 83 | 71 | 65.60% | +4 |
+| 0.014 | 261 | 104 | 85 | 65.39% | -3 |
+| 0.020 | 350 | 130 | 100 | 65.36% | -4 |
+| 0.050 | 691 | 167 | 114 | 65.30% | -6 |
+| 0.100 | 943 | 173 | 117 | 65.27% | -7 |
+| ≥0.200 | 1156~1305 | 181 | 120 | 65.36% | -4 |
+
+解读：
+
+- 只有 full 极度不确定（相对间隔约 ≤0.01）时有**很微弱**正向：最好 τ=0.005 得 65.79%，比 full
+  高 0.31pp，多对 10 个样本，只有 37 个样本被改判；
+- τ 放宽到 0.014 后转负，说明更一般的不确定样本上 upper 也未必可靠；
+- 这是**在测试集上扫描 τ 的探索性结果**，37 次改判净 +10，统计上很弱，且 τ 是挑出来的最优值。
+  不能直接当有效结论；下一步必须冻结 τ=0.005 后用新 seed 验证。
+
+---
+
+## 2026-12-24｜待提交（在 af75a5f 之上）｜多种子验证脚本 + 本工作日志
+
+这次还没 push 的本地改动（下一次提交应该把它们一起带上）：
+
+- `tools/run_ntu60_pilot.py`：加 `--seed`，传给 full、upper 两个 main.py 子进程。
+- `tools/evaluate_confidence_gate.py`：加 `--fixed-tau`（默认 0.005），在报告 JSON 里额外保存
+  `fixed_tau_result`，打印 `FROZEN tau = ... -> rerank_acc=... net_vs_full=... switches=...`；
+  多种子只看冻结阈值结果，不在新 seed 上重新挑 τ。
+- `ROBUST_PARTS.md`：补 seed2/3 命令与并行 GPU 用法。
+- `WORKLOG.md`（本文件）：从项目开始详细记录。
+
+### 下一步要做的（尚未完成）
+
+seed 2 和 seed 3 必须**同时重新训练 full 和 upper**（不能用 seed 1 的 full），新输出放
+`output/seed_sweep/seed2/`、`output/seed_sweep/seed3/`；注意每次新 tmux 都 `conda activate flora1`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/run_ntu60_pilot.py --seed 2 \
+  --full-out output/seed_sweep/seed2/full \
+  --upper-out output/seed_sweep/seed2/upper \
+  --report output/seed_sweep/seed2/rerank.json
+
+CUDA_VISIBLE_DEVICES=0 python tools/evaluate_confidence_gate.py \
+  --full output/seed_sweep/seed2/full/zsl_scores.npz \
+  --expert output/seed_sweep/seed2/upper/zsl_scores.npz \
+  --fixed-tau 0.005 \
+  --json output/seed_sweep/seed2/confidence_sweep.json
+```
+
+seed 3 同理换 `--seed 3`、输出目录 `seed3`、另一张卡 `CUDA_VISIBLE_DEVICES=1`。
+
+### 目前状态和结论（截至本日志）
+
+- 代码：远程分支最新 `af75a5f`；本地还有上一节列的未提交改动（包括本文件）。
+- seed 1 full 基线：**65.48%**。
+- 无过滤 upper 重排：负（63.38% 及以下）。
+- competence + top1_gate：负（64.75%～65.48%，没有超过 full）。
+- confidence τ 扫描：仅 τ≈0.005 的极小正信号（65.79%，净 +10）；探索性、未复现。
+- 目前**没有任何经过验证的整体提升**。在 seed 2/3 出来之前，不要写成“方法有效”。
+
+### 重要坑/注意事项（以后看这里）
+
+1. 永远先检查 conda 提示符 `(flora1)`，否则会在 base 环境报 `No module named yaml`；
+2. 本地 git 必须在 `C:\Users\86157\flora\Flora` 里运行，不是外层 `flora` 目录；
+3. push 失败时曾用本地代理一次：`git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 push origin exp/part-experts`（该端口是当时本机代理，不保证以后可用）；
+4. 服务器 `git pull` 有时 TLS 被中断，可重试或加 `-c http.version=HTTP/1.1`；push 成功后远程才更新；
+5. **`66.79%` 已作废**，是 ground-truth 泄漏；永远不要把 1644 行 expert 分数当完整测试覆盖；
+6. **`full recall@k` 不是准确率**；97.39% 的 top5 recall 只是候选覆盖，最终看 `rerank_acc`；
+7. 任何门控只能使用模型预测/分数；真值只在算指标时用；
+8. τ=0.005 是 seed1 扫描出的候选，不是已确认阈值；新 seed 必须冻结使用，不能重新挑最好。

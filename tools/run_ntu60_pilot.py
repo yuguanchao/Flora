@@ -40,15 +40,19 @@ def main():
     parser.add_argument("--skip-full", action="store_true")
     parser.add_argument("--skip-upper", action="store_true")
     parser.add_argument("--ks", nargs="+", type=int, default=[1, 2, 3, 5, 8, 12])
+    parser.add_argument("--seed", type=int, default=1,
+                        help="random seed passed to both main.py runs (default: 1)")
     args = parser.parse_args()
 
     py = sys.executable
     if not args.skip_full:
         run([py, "main.py", "--config", args.config,
-             "--mask-mode", "none", "--out-dir", args.full_out])
+             "--mask-mode", "none", "--out-dir", args.full_out,
+             "--seed", str(args.seed)])
     if not args.skip_upper:
         run([py, "main.py", "--config", args.config,
-             "--mask-mode", "upper_only", "--out-dir", args.upper_out])
+             "--mask-mode", "upper_only", "--out-dir", args.upper_out,
+             "--seed", str(args.seed)])
 
     full_scores = os.path.join(args.full_out, "zsl_scores.npz")
     upper_scores = os.path.join(args.upper_out, "zsl_scores.npz")

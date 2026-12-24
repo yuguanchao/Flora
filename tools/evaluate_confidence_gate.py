@@ -55,6 +55,8 @@ def main():
     parser.add_argument("--full", required=True)
     parser.add_argument("--expert", required=True)
     parser.add_argument("--json", default=None)
+    parser.add_argument("--fixed-tau", type=float, default=0.005,
+                        help="tau frozen from seed-1 exploration for prospective multi-seed checks")
     args = parser.parse_args()
 
     full = _load(args.full)
@@ -156,6 +158,26 @@ def main():
         print("{:5.3f} | {:14d} | {:17d} | {:8d} | {:9.2f}% | {:+10d}".format(
             tau, row["uncertain_both_competent"], row["upper_prefers_top2"],
             row["switches_pass_margin_check"], acc, net))
+
+    # Frozen-threshold summary for multi-seed validation; do not re-select tau
+    # for each new seed.
+    frozen_uncertain = pair_ok & (margin_full <= args.fixed_tau)
+    frozen_switch_candidates = frozen_uncertain & upper_prefers_c2
+    frozen_trigger = frozen_switch_candidates & upper_margin_bigger
+    frozen_pred = np.where(frozen_trigger, top2_raw, full_pred)
+    frozen_acc = _acc(frozen_pred, true_raw)
+    frozen_net = int((frozen_pred == true_raw).sum() - full_correct.sum())
+    report["fixed_tau_result"] = {
+        "tau": float(args.fixed_tau),
+        "unchanged_pred_acc": report["full_acc"],
+        "rerank_acc": frozen_acc,
+        "net_correct_samples_vs_full": frozen_net,
+        "switches_pass_margin_check": int(frozen_trigger.sum()),
+        "switch_candidates": int(frozen_switch_candidates.sum()),
+        "uncertain_both_competent": int(frozen_uncertain.sum()),
+    }
+    print("\nFROZEN tau = {} -> rerank_acc={:.2f}% net_vs_full={:+d} switches={}".format(
+        args.fixed_tau, frozen_acc, frozen_net, int(frozen_trigger.sum())))
 
     if args.json:
         os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)

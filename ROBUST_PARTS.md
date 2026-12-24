@@ -105,6 +105,27 @@ python tools/evaluate_confidence_gate.py \
 脚本会打印 τ 扫描；**这是在测试集上的探索性扫描，不能挑最好的 τ 直接当最终结果**，
 需要固定阈值后再在验证集/新 seed 上确认。
 
+### 多种子验证（seed 2 / 3）
+
+`run_ntu60_pilot.py --seed N` 会把同一个 seed 传给 full 和 upper 两个独立进程。新 seed 必须**同时重训
+full 和 upper**（不能继承 seed 1 的 full）。τ=0.005 是从 seed 1 的扫描里冻结下来的，新 seed 只用这个值确认，
+不要每个 seed 再挑一次最好 τ：
+
+```bash
+# 可以在两个 tmux 会话里分别占用两张 3090 并行
+CUDA_VISIBLE_DEVICES=0 python tools/run_ntu60_pilot.py --seed 2 \
+  --full-out output/seed_sweep/seed2/full \
+  --upper-out output/seed_sweep/seed2/upper \
+  --report output/seed_sweep/seed2/rerank.json
+CUDA_VISIBLE_DEVICES=0 python tools/evaluate_confidence_gate.py \
+  --full output/seed_sweep/seed2/full/zsl_scores.npz \
+  --expert output/seed_sweep/seed2/upper/zsl_scores.npz \
+  --fixed-tau 0.005 \
+  --json output/seed_sweep/seed2/confidence_sweep.json
+
+# seed 3 换 CUDA_VISIBLE_DEVICES=1，输出目录换成 seed3
+```
+
 ## 3. 其他缺部位专家（第一轮有信号后再开）
 
 同一份 Config 通过 `--mask-mode` 切换：

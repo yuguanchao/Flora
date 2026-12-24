@@ -258,7 +258,9 @@ full-skeleton → part-expert pilot. The new experiment also supports a
 trains and scores on classes whose necessary body parts are visible. See
 [ROBUST_PARTS.md](ROBUST_PARTS.md) for the exact commands and which assets are
 needed. The two-expert pilot can be run from the repository root with
-`python tools/run_ntu60_pilot.py`.
+`python tools/run_ntu60_pilot.py`. The complete experiment history, including
+invalidated results and evaluation pitfalls, is recorded in [WORKLOG.md](WORKLOG.md)
+and should be updated before every push.
 
 ## Acknowledgements
 This repo is based on [Shift-GCN](https://github.com/kchengiva/Shift-GCN), [CrossFlow](https://github.com/qihao067/CrossFlow), [STAR](https://github.com/cseeyangchen/STAR), [Neuron](https://github.com/cseeyangchen/Neuron), and [TDSM](https://github.com/KAIST-VICLab/TDSM). Part of the pre-trained skeleton features is derived from [SynSE](https://github.com/skelemoa/synse-zsl) and [SA-DAVE](https://github.com/pha123661/SA-DVAE). The semantics for the NTU-series datasets are obtained from [SA-DAVE](https://github.com/pha123661/SA-DVAE)
