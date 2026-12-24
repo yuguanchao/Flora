@@ -115,7 +115,7 @@ class Trainer:
             # completely. Class anchors stay raw; a cluster prototype adds a
             # coarse target, and the deciding phase adds a same-cluster margin.
             if getattr(self.args, 'neighbor_mode', 'text') != 'text':
-                raise ValueError("--cluster-path cannot be combined with --neighbor-mode atom")
+                raise ValueError("--cluster-path cannot be combined with --neighbor-mode other than text")
             if self.args.mask_mode != 'none' or self.competence_active:
                 raise NotImplementedError("--cluster-path is currently supported only for the full expert (mask_mode=none)")
             class_to_cluster, cluster_members = load_manual_clusters(cluster_path, semantic_embeddings.shape[0])
@@ -165,13 +165,17 @@ class Trainer:
             )
         elif neighbor_mode == 'text':
             similarity = text_similarity
+        elif neighbor_mode == 'shuffle':
+            if self.args.mask_mode != 'none' or self.competence_active:
+                raise NotImplementedError("--neighbor-mode shuffle is supported only for the full expert (mask_mode=none)")
+            similarity = text_similarity  # weights remain the original text-cosine top-k weights
         else:
             raise ValueError("Unknown neighbor_mode: {}".format(neighbor_mode))
         neighbor_weight_source = getattr(self.args, 'neighbor_weight_source', 'selected')
         if neighbor_weight_source not in ('selected', 'text'):
             raise ValueError("Unknown neighbor_weight_source: {}".format(neighbor_weight_source))
-        if neighbor_mode == 'text' and neighbor_weight_source == 'text':
-            # no-op: in text mode both choices use text cosine
+        if neighbor_mode in ('text', 'shuffle') and neighbor_weight_source == 'text':
+            # no-op: the text weight vector is also the baseline weight in these modes
             neighbor_weight_source = 'selected'
         self.neighbor_similarity = similarity
 
@@ -207,11 +211,47 @@ class Trainer:
             topk_values, topk_indices = topk_excluding_self(similarity, self.args.topk)
             if neighbor_weight_source == 'text':
                 topk_values = text_similarity.gather(1, topk_indices)
+            neighbor_source = semantic_embeddings
+            if neighbor_mode == 'shuffle':
+                # Random-neighbor control. Keep each class's original top-k weights
+                # and the norm of the neighbor feature it replaces; change only
+                # which class supplies the neighbour. Avoid the original top-k
+                # and the class itself when sampling, so the control truly differs
+                # from the semantic-neighbor baseline.
+                original_topk_indices = topk_indices.detach().cpu().numpy()
+                rng = np.random.default_rng(int(getattr(self.args, 'shuffle_neighbor_seed', 0)))
+                shuffled = np.empty_like(original_topk_indices)
+                num_classes = semantic_embeddings.shape[0]
+                for class_i in range(num_classes):
+                    excluded = set(original_topk_indices[class_i].tolist()) | {class_i}
+                    pool = np.array([c for c in range(num_classes) if c not in excluded], dtype=np.int64)
+                    if self.args.topk > len(pool):
+                        raise ValueError("topk={} is too large for random-neighbor control with {} classes".format(
+                            self.args.topk, num_classes
+                        ))
+                    shuffled[class_i] = rng.choice(pool, size=self.args.topk, replace=False)
+                shuffled_indices = torch.as_tensor(shuffled, dtype=torch.long, device=semantic_embeddings.device)
+                original_features = semantic_embeddings[topk_indices]  # (C, k, token, dim)
+                random_features = semantic_embeddings[shuffled_indices]  # (C, k, token, dim)
+                original_norm = original_features.flatten(start_dim=2).norm(dim=-1)  # (C, k)
+                random_norm = random_features.flatten(start_dim=2).norm(dim=-1)  # (C, k)
+                norm_scale = original_norm / (random_norm + 1e-8)
+                neighbor_source = random_features * norm_scale.unsqueeze(-1).unsqueeze(-1)
+                self.original_text_topk_indices = topk_indices.detach().cpu()
+                topk_indices = shuffled_indices
+                self.shuffle_neighbor_indices = shuffled_indices.detach().cpu()
+                self.logger.info(
+                    "Neighbor source: random-neighbor control (seed={}, original text weights kept, "
+                    "feature norms matched, sampled outside original top-k).".format(
+                        getattr(self.args, 'shuffle_neighbor_seed', 0)
+                    )
+                )
             self.topk_similarity_indices = topk_indices
             self.topk_similarity_values = topk_values
             neighbor_part = torch.zeros_like(semantic_embeddings)
             for j in range(self.args.topk):
-                neighbor_part += (self.args.mixed_weights / self.args.topk) * topk_values[:, j].view(-1, 1, 1) * semantic_embeddings[topk_indices[:, j]]
+                neighbor_feature = neighbor_source[:, j] if neighbor_source.dim() == 4 else neighbor_source[topk_indices[:, j]]
+                neighbor_part += (self.args.mixed_weights / self.args.topk) * topk_values[:, j].view(-1, 1, 1) * neighbor_feature
             self.attuned_semantics = semantic_embeddings + neighbor_part
         if neighbor_mode == 'atom':
             text_masked = text_similarity.clone()

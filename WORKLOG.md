@@ -685,3 +685,14 @@ shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先
 - 新文件 `CLUSTER_PILOT.md`：机制、命令、对照和注意事项。
 - 本地 feature-path smoke（`align_iter=2,total_iter=4,batch=16`）跑通，保存 `best_zsl.pt`/`zsl_scores.npz`；
   原 text-neighbor 路径 regression smoke 也跑通。准确率无意义；真实训练待服务器跑。
+
+## 2026-12-24｜未提交｜random-neighbor 控制开关
+
+- 目的：检验 Flora 的 neighbor smoothing 收益来自语义邻居身份，还是类无关的
+  anchor mixing / 正则（合并簇替代失败、atom-neighbor −10pp、raw-only −2.55pp 后的机制诊断）。
+- `options.py`：`--neighbor-mode` 增加 `shuffle`；新增 `--shuffle-neighbor-seed`（默认 0）。
+- `trainer.py`：shuffle 模式**只换邻居身份**：保留原 text cosine top-k 权重与每类原权重尺度；
+  从该类原 top-k 之外且非自身的类无放回随机抽 k 个；把随机邻居特征缩放到被替换邻居原全局 L2 范数；
+  其余 VAE/flow/训练超参不变。
+- 新文件 `RANDOM_NEIGHBOR_CONTROL.md`：说明控制设计、命令、比较基准（65.48/62.93）和先 seed1 后多 seed 的验收。
+- 默认 text 模式不变；不引入新可学习参数。
