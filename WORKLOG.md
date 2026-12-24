@@ -545,3 +545,91 @@ server 用 `configs/robust/ntu60_xsub_unseen5_raw.yaml`，seed1，unseen=`[10,11
   missing_one_arm 覆盖 unseen 9 类、seen 6 类训练；30 类被两专家完全划分，无混合未覆盖。
 - 若 30/30 仍不胜 full，就停止继续换 split / 扩专家。
 - 同时本地还留有 55/5 结果记录和 `run_ntu60_pilot.py` 的 ks 自动过滤修复（待提交）。
+
+---
+
+## 2026-12-24｜a965116 之后｜NTU-60 X-sub 30/30 探索结果（seed1）
+
+unseen 30 类，测试集 N=8238，full C=30，upper C=21，缺臂专家 C=9。
+
+### 单独结果
+
+- `full`：**34.87%**。
+- `upper_only`：有资格的 unseen 21 类，5770 个合格真值样本（70.04% of test）；
+  - full 在同子集 36.29%，upper 同子集 **36.64%**（略高于 full）；
+  - fixes=453, breaks=433, both_correct=1661, both_wrong=3223；
+  - `top1_gate`: k1 34.87，k2 33.86（净 -84），k3 33.78（-90），k5 33.86（-84），k8 33.88（-82），k12 33.90（-80）。仍大负。
+- `missing_one_arm`：有资格 unseen 9 类，2468 个样本；日志 best **32.13%**；
+  对照 full 在同 2468 样本上约31.56%，缺臂略高0.57pp，但单独绝对水平仍很低。
+
+### 门控结果
+
+- confidence gate（只 full+upper）固定 τ=0.005：34.83%（净 **-4**，改判318）。
+  整个扫描中最好的 τ=0.004 才 34.90%（净 +2，+0.03pp），其余大多为负；τ≥0.02 大量负。
+- 三专家 competence lattice（raw relative margin）：
+
+| τ | routed upper/arm/fallback | changed | rerank_acc | net_vs_full |
+|---:|---:|---:|---:|---:|
+| 0.001 | 148 / 70 / 8020 | 118 | 34.83% | -4 |
+| **0.004** | **563 / 284 / 7391** | **416** | **34.92%** | **+4** |
+| 0.005 | 675 / 357 / 7206 | 498 | 34.89% | +1 |
+| 0.008 | 1018 / 543 / 6677 | 735 | 34.73% | -12 |
+| 0.010 | 1225 / 655 / 6358 | 877 | 34.73% | -12 |
+| 0.014 | 1596 / 922 / 5720 | 1088 | 34.46% | -34 |
+| 0.020 | 2082 / 1223 / 4933 | 1344 | 34.26% | -51 |
+| 0.050 | 3222 / 1936 / 3080 | 1791 | 33.79% | -89 |
+| 0.100 | 4251 / 2248 / 1739 | 1927 | 33.90% | -80 |
+| 0.200 | 5256 / 2269 / 713 | 1941 | 33.84% | -85 |
+| 0.300 | 5523 / 2269 / 446 | 1941 | 33.84% | -85 |
+| 1.000 | 5575 / 2269 / 394 | 1941 | 33.84% | -85 |
+
+- 全部阈值中最好只有 τ=0.004 的 **34.92%，比 full 高 +0.05pp（净 +4/8238）**；τ=0.005 仅 +1。
+  该优势是事后从扫描中挑出的，远小于 seed 波动，不能作为有效结论。
+- 结论：30/30 没出现更高提升；与 55/5 一样不支持 multi-expert gating 的稳定收益。
+  已停止继续换 split / 扩专家；当前最好结论仍是 full 单模型。
+
+---
+
+## 2026-12-24｜待提交｜重新尝试：原子动作邻居替换 Flora 的语义邻居来源
+
+- 背景：多专家路由停掉后，用户问能否把 Flora baseline 和“原子动作”理念融合。当前只做最小切口：
+  **用可解释的原子集合重合度来定义 Flora 的类间语义邻居**，而不是继续加专家或 router。
+- 新增 `semantics/ntu60_atoms.json`：基于 `ntu60.csv` 动作 caption 手工标注 60 类 coarse motion atoms
+  （42 个 atom，binary incidence；单一词表、非学习 tokenizer）。
+- 新增 `utils/atoms.py`：读取 atom sets，计算类间 Jaccard similarity matrix。
+- `trainer.py` `load_prototypes()`：
+  - 仍先算原 CLIP 平均文本 embedding 的 cosine `text_similarity`；默认 `--neighbor-mode text` 与原版一致；
+  - `--neighbor-mode atom` 时 similarity = atom Jaccard + `1e-6 * text_cosine`（仅作完全相同的 atom 集合
+    的 tie-break，不改变 atom 主因）；topk 排除自身后按此选邻居、用相似度值作邻居权重，VAE/loss/轮数不变；
+  - 日志会报告 `Neighbor source: atom Jaccard (60 classes, 42 unique atoms)` 以及
+    `Atom neighbors differ from text top-1 for 38/60 classes`。
+- `options.py`：加 `--neighbor-mode {text,atom}`、`--atom-path semantics/ntu60_atoms.json`。
+- `tools/show_atom_neighbors.py`：打印每类的 top-k atom 邻居与 Jaccard 分数，便于先做语义 sanity check。
+- `ROBUST_PARTS.md`：补命令。
+
+### 本轮验证
+
+- py_compile 通过；
+- 用官方 SynSE 预提取特征做 2 轮 smoke（只验证流程、8.10%/8.20% 无意义）：
+  - atom mode 正常打印 `Neighbor source: atom Jaccard ...`、`Atom neighbors differ...38/60`，exit0；
+  - text mode 回归 smoke 仍 8.10%，与改动前相同，说明默认原版行为没被改坏。
+- atom smoke 输出与旧日志已清理。**正式 atom-neighbor full seed1 尚未训练**。
+
+### 下一步
+
+服务器 `conda activate flora1` / `git pull` 后先查看 atom 邻居：
+
+```bash
+python tools/show_atom_neighbors.py --topk 3 --classes 9 10 22 23 29 30
+```
+
+然后只试 full（与 baseline 65.48% 同 split/seed）：
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode none --neighbor-mode atom --seed 1 \
+  --out-dir output/atom_neighbors/ntu60_unseen12_atom_full
+```
+
+若 atom neighbor 的 Best ZSL 不高于 baseline 65.48%，这条不立项；若高于，再做 per-class 邻居改变分析和
+shuffle-atom 对照。原子邻居是纯语义图，需注意当前**没有**先做运动学一致性审计（手工 atom 是探索版）。

@@ -223,6 +223,31 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
 
 推理时“按样本选最自信专家”尚未成为主结果：不同专家的速度误差尺度不同，直接比 MSE 或 softmax confidence 不可靠，需要校准。
 
+### 原子动作邻居（`--neighbor-mode atom`）
+
+先看手工原子词表的邻居是否合理：
+
+```bash
+python tools/show_atom_neighbors.py --topk 3 --classes 9 10 22 23 29 30
+```
+
+`semantics/ntu60_atoms.json` 是基于 `ntu60.csv` 动作 caption 手工标注的 60 类 coarse motion-atom
+集合（42 个 atom）；`utils/atoms.py` 计算类间 Jaccard overlap。`--neighbor-mode atom` 只替换 Flora
+`load_prototypes()` 里的邻居来源和权重：不用整句 CLIP cosine，改用 atom Jaccard，再用 1e-6×text cosine
+打破完全相同的 atom 集合的 tie（不会改变邻居选择的 atom 主因）；VAE、loss、训练轮数、seed、仅 seen
+训练都不变。
+
+先只试 full 单模型，seed1，与已有同 seed 的 full 65.48% 对比：
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode none --neighbor-mode atom --seed 1 \
+  --out-dir output/atom_neighbors/ntu60_unseen12_atom_full
+```
+
+默认 `--neighbor-mode text`，旧行为不变。这个实验只验证“atom 邻居是否能改善 Flora 的语义邻域”，
+不是再把多专家路由加回来。
+
 ### 第三专家 missing_one_arm 的第一版设定（探索）
 
 - `missing_one_arm`：每条样本随机遮左臂或右臂，在 `utils.init_seed(seed)` 后由 numpy RNG 决定；训练/测试都会这样遮。

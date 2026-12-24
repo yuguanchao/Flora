@@ -261,6 +261,9 @@ needed. The two-expert pilot can be run from the repository root with
 `python tools/run_ntu60_pilot.py`. The complete experiment history, including
 invalidated results and evaluation pitfalls, is recorded in [WORKLOG.md](WORKLOG.md)
 and should be updated before every push.
+An exploratory `--neighbor-mode atom` switch replaces the text-cosine class
+neighbors with overlap of the manual atom vocabulary in
+`semantics/ntu60_atoms.json` (see [ROBUST_PARTS.md](ROBUST_PARTS.md)).
 
 ## Acknowledgements
 This repo is based on [Shift-GCN](https://github.com/kchengiva/Shift-GCN), [CrossFlow](https://github.com/qihao067/CrossFlow), [STAR](https://github.com/cseeyangchen/STAR), [Neuron](https://github.com/cseeyangchen/Neuron), and [TDSM](https://github.com/KAIST-VICLab/TDSM). Part of the pre-trained skeleton features is derived from [SynSE](https://github.com/skelemoa/synse-zsl) and [SA-DAVE](https://github.com/pha123661/SA-DVAE). The semantics for the NTU-series datasets are obtained from [SA-DAVE](https://github.com/pha123661/SA-DVAE)

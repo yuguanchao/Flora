@@ -67,6 +67,11 @@ def get_args_parser():
     parser.add_argument('--competence-path', type=str, default=None,
                         help='JSON defining which classes each masked expert is allowed to train on/score. '
                              'Only applied when mask_mode is not none; no entry means no filtering.')
+    parser.add_argument('--neighbor-mode', type=str, default='text', choices=['text', 'atom'],
+                        help="class-neighbor source for attuned semantics: 'text' = original CLIP cosine; "
+                             "'atom' = Jaccard overlap of hand-annotated motion-atom sets")
+    parser.add_argument('--atom-path', type=str, default='semantics/ntu60_atoms.json',
+                        help='JSON with per-class atom sets for --neighbor-mode atom')
 
     # test
     parser.add_argument('--step-ratio', type=float, default=0.5, help='ratio of steps for testing')

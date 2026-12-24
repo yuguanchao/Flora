@@ -6,6 +6,7 @@ import numpy as np
 from models.fm import MappingNet
 import utils.utils as utils
 from utils.competence import load_competence_classes
+from utils.atoms import load_atom_sets, jaccard_similarity_matrix
 
 class Trainer:
     def __init__(self, args):
@@ -106,6 +107,37 @@ class Trainer:
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
         semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2)
+        semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
+        text_similarity = F.cosine_similarity(
+            semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1
+        )
+        self.text_similarity = text_similarity  # diagnostic/reference graph
+        neighbor_mode = getattr(self.args, 'neighbor_mode', 'text')
+        if neighbor_mode == 'atom':
+            atom_sets = load_atom_sets(self.args.atom_path, semantic_embeddings.shape[0])
+            atom_sim = torch.from_numpy(jaccard_similarity_matrix(atom_sets)).to(semantic_embeddings.device)
+            # The tiny text-cosine term is only a deterministic tie breaker.  It
+            # does not make this a hybrid model; the selected neighbor is driven
+            # by atom-set Jaccard overlap.
+            similarity = atom_sim + 1e-6 * text_similarity
+            self.atom_similarity = atom_sim
+            self.logger.info(
+                "Neighbor source: atom Jaccard ({} classes, {} unique atoms).".format(
+                    len(atom_sets), len(set().union(*atom_sets))
+                )
+            )
+        elif neighbor_mode == 'text':
+            similarity = text_similarity
+        else:
+            raise ValueError("Unknown neighbor_mode: {}".format(neighbor_mode))
+        self.neighbor_similarity = similarity
+
+        def topk_excluding_self(sim, k):
+            masked = sim.clone()
+            masked.fill_diagonal_(float('-inf'))
+            values, indices = torch.topk(masked, k=k, dim=-1)
+            return values, indices
+
         if self.competence_active:
             # Build the semantic neighborhood only inside this expert's
             # competent classes; otherwise an upper-body expert could still
@@ -113,13 +145,11 @@ class Trainer:
             allowed_ids = sorted(set(self.train_classes) | set(self.eval_unseen_classes))
             allowed = torch.tensor(allowed_ids, dtype=torch.long, device=semantic_embeddings.device)
             scoped_embeddings = semantic_embeddings[allowed]  # (M, token, 768*2)
-            scoped_mean = scoped_embeddings.mean(1)
-            similarity = F.cosine_similarity(scoped_mean.unsqueeze(1), scoped_mean.unsqueeze(0), dim=-1)
+            scoped_similarity = similarity[allowed][:, allowed]
             k = self.args.topk
             if k >= len(allowed_ids):
                 raise ValueError("topk={} must be smaller than competent class count {}".format(k, len(allowed_ids)))
-            topk_values, topk_indices = torch.topk(similarity, k=k + 1, dim=-1)
-            topk_values, topk_indices = topk_values[:, 1:], topk_indices[:, 1:]
+            topk_values, topk_indices = topk_excluding_self(scoped_similarity, k)
             attuned_scoped = scoped_embeddings.clone()
             neighbor_part = torch.zeros_like(scoped_embeddings)
             for j in range(k):
@@ -129,17 +159,22 @@ class Trainer:
             self.attuned_semantics[allowed] = attuned_scoped
         else:
             # Original Flora neighbor-aware semantics over all 60 classes.
-            semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
-            self.text_similarity = F.cosine_similarity(semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1)  # (60, 60)
-            self.topk_similarity_indices = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).indices[:, 1:]  # (60, topk) except itself
-            self.topk_similarity_values = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).values[:, 1:]  # (60, topk)  except itself
-            self.attuned_semantics = torch.zeros(semantic_embeddings.size(), device=semantic_embeddings.device)
-            for k in range(self.args.topk):
-                topi_semantics = torch.zeros(self.attuned_semantics.size(),device=semantic_embeddings.device)
-                for i in range(self.attuned_semantics.shape[0]):
-                    topi_semantics[i] = (self.topk_similarity_values[i, k] * semantic_embeddings[self.topk_similarity_indices[i, k], :, :]).unsqueeze(0)
-                self.attuned_semantics += self.args.mixed_weights / self.args.topk * topi_semantics
-            self.attuned_semantics += semantic_embeddings
+            topk_values, topk_indices = topk_excluding_self(similarity, self.args.topk)
+            self.topk_similarity_indices = topk_indices
+            self.topk_similarity_values = topk_values
+            neighbor_part = torch.zeros_like(semantic_embeddings)
+            for j in range(self.args.topk):
+                neighbor_part += (self.args.mixed_weights / self.args.topk) * topk_values[:, j].view(-1, 1, 1) * semantic_embeddings[topk_indices[:, j]]
+            self.attuned_semantics = semantic_embeddings + neighbor_part
+        if neighbor_mode == 'atom':
+            text_masked = text_similarity.clone()
+            text_masked.fill_diagonal_(float('-inf'))
+            text_top1 = text_masked.argmax(dim=1)
+            atom_masked = similarity.clone()
+            atom_masked.fill_diagonal_(float('-inf'))
+            atom_top1 = atom_masked.argmax(dim=1)
+            changed = int((text_top1 != atom_top1).sum().item())
+            self.logger.info("Atom neighbors differ from text top-1 for {}/{} classes.".format(changed, len(atom_top1)))
         self.logger.info(f'Attuned Semantics Successfully.')
 
     def train_learning_phase(self):
