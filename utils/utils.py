@@ -46,10 +46,11 @@ def cycle(iterable):
         for x in iterable:
             yield x
 
-def load_data(Feeder, args, unseen_classes, seed_fun, batch_size, split_type='train', use_features=True, low_shot=False, percentage=0.1):
+def load_data(Feeder, args, unseen_classes, seed_fun, batch_size, split_type='train', use_features=True, low_shot=False, percentage=0.1, allowed_classes=None):
     data_loader = torch.utils.data.DataLoader(
         dataset=Feeder(args.data_path, unseen_classes, split_type, use_features, low_shot, percentage,
-                       mask_mode=getattr(args, 'mask_mode', 'none')),
+                       mask_mode=getattr(args, 'mask_mode', 'none'),
+                       allowed_classes=allowed_classes),
         batch_size=batch_size,
         shuffle=True if split_type == 'train' else False,
         num_workers=args.num_worker,

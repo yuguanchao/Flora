@@ -1,12 +1,12 @@
 # Raw-coordinate pilot for robust part-expert Flora (NTU-60 48/12 seen/unseen).
 # Usage:
 #   python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
-#       --mask-mode upper_only --out-dir output/robust/ntu60_unseen12_upper_only
+#       --mask-mode upper_only --out-dir output/robust_comp/ntu60_unseen12_upper_only
 # Override --mask-mode with: none, upper_only, missing_left_arm,
 # missing_right_arm, missing_left_leg, missing_right_leg, missing_upper_body.
 
 seed: 1
-out_dir: output/robust/ntu60_unseen12_full
+out_dir: output/robust_comp/ntu60_unseen12_full
 task_name: ntu60_xsub_seen48_unseen12
 
 num_class: 48
@@ -47,6 +47,7 @@ low_shot: False
 percentage: 0.1
 num_worker: 0
 mask_mode: none
+competence_path: semantics/ntu60_competence.json
 
 semantic_path: semantics
 max_length: 35

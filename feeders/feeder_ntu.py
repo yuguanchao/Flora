@@ -4,7 +4,7 @@ from .part_masks import apply_part_mask_array, validate_mask_mode
 
 
 class Feeder(Dataset):
-    def __init__(self, data_path, unseen_classes, split_type='train', use_features=True, low_shot=True, percentage=0.01, mask_mode='none'):
+    def __init__(self, data_path, unseen_classes, split_type='train', use_features=True, low_shot=True, percentage=0.01, mask_mode='none', allowed_classes=None):
         self.data_path = data_path
         self.unseen_classes = unseen_classes
         self.split_type = split_type
@@ -22,6 +22,24 @@ class Feeder(Dataset):
             self.load_feature()
         else:
             self.load_data()
+        # Position of each sample in the unfiltered split.  This lets the
+        # evaluator align a competence-filtered expert with the full expert.
+        self.original_index = np.arange(len(self.label), dtype=np.int64)
+        # Competence-filtered expert: keep only raw class ids in allowed_classes
+        # for both its training set and its eligible ZSL evaluation set.
+        if allowed_classes is not None:
+            keep = np.isin(self.label, np.asarray(sorted(allowed_classes), dtype=np.int64))
+            if not np.any(keep):
+                raise ValueError(
+                    "No samples left after competence filtering for split '{}', mask '{}'".format(self.split_type, mask_mode)
+                )
+            original_total = len(self.label)
+            self.data = self.data[keep]
+            self.label = self.label[keep]
+            self.original_index = self.original_index[keep]
+            if hasattr(self, 'sample_name'):
+                self.sample_name = [name for name, is_keep in zip(self.sample_name, keep) if is_keep]
+            print("Competence filter {}: kept {}/{} samples".format(self.split_type, len(self.label), original_total))
         if self.split_type == 'train' and self.low_shot == True:
             self.sample_data()
 
@@ -92,14 +110,17 @@ class Feeder(Dataset):
     def sample_data(self):
         sampled_data = []
         sampled_label = []
+        sampled_original_index = []
         for cls in np.unique(self.label):
             cls_indices = np.where(self.label == cls)[0]
             sample_size = max(1, int(self.percentage * len(cls_indices)))  
             sampled_indices = np.random.choice(cls_indices, size=sample_size, replace=False)
             sampled_data.append(self.data[sampled_indices])
             sampled_label.append(self.label[sampled_indices])
+            sampled_original_index.append(self.original_index[sampled_indices])
         self.data = np.concatenate(sampled_data, axis=0)
         self.label = np.concatenate(sampled_label, axis=0)
+        self.original_index = np.concatenate(sampled_original_index, axis=0)
         self.sample_name = ['train_' + str(i) for i in range(len(self.data))]
         print(f"Sampled {len(self.data)} samples for training.")
 
@@ -126,5 +147,5 @@ class Feeder(Dataset):
         contrast_data_numpy = self.data[contrast_index]
         contrast_label = self.label[contrast_index]
         contrast_data_numpy = np.array(contrast_data_numpy)
-        return data_numpy, label, contrast_data_numpy, contrast_label, index
+        return data_numpy, label, contrast_data_numpy, contrast_label, int(self.original_index[index])
     

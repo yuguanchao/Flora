@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Run the first two-expert NTU-60 ZSL pilot and its top-k rerank analysis.
+"""Run the competence-filtered two-expert NTU-60 ZSL pilot.
 
 This is deliberately just two independent Flora runs:
   1. full skeleton  -> error matrix F
-  2. upper-body-only expert -> error matrix U
-Then evaluate: take F's top-k candidates and rerank only those with U.
+  2. upper-body-only expert trained/scored only on upper-competent classes -> U
+Then evaluate: restrict F's top-k candidates to U's competent classes, rerank
+only those with U, and fall back to full for everything else.
+
+The default output directories are NEW (output/robust_comp/) so the previous
+unfiltered upper-only run under output/robust/ is not overwritten.
 
 Example (from the Flora repository root):
     python tools/run_ntu60_pilot.py
@@ -30,8 +34,9 @@ def run(cmd):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/robust/ntu60_xsub_unseen12_raw.yaml")
-    parser.add_argument("--full-out", default="output/robust/ntu60_unseen12_full")
-    parser.add_argument("--upper-out", default="output/robust/ntu60_unseen12_upper_only")
+    parser.add_argument("--full-out", default="output/robust_comp/ntu60_unseen12_full")
+    parser.add_argument("--upper-out", default="output/robust_comp/ntu60_unseen12_upper_only")
+    parser.add_argument("--report", default="output/robust_comp/ntu60_unseen12_rerank.json")
     parser.add_argument("--skip-full", action="store_true")
     parser.add_argument("--skip-upper", action="store_true")
     parser.add_argument("--ks", nargs="+", type=int, default=[1, 2, 3, 5, 8, 12])
@@ -47,10 +52,9 @@ def main():
 
     full_scores = os.path.join(args.full_out, "zsl_scores.npz")
     upper_scores = os.path.join(args.upper_out, "zsl_scores.npz")
-    report = os.path.join("output", "robust", "ntu60_unseen12_rerank.json")
     run([py, "tools/evaluate_rerank.py", "--full", full_scores,
          "--expert", upper_scores, "--ks", *[str(k) for k in args.ks],
-         "--json", report])
+         "--json", args.report])
 
 
 if __name__ == "__main__":

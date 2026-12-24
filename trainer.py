@@ -5,6 +5,7 @@ from torch.nn import functional as F
 import numpy as np
 from models.fm import MappingNet
 import utils.utils as utils
+from utils.competence import load_competence_classes
 
 class Trainer:
     def __init__(self, args):
@@ -14,6 +15,7 @@ class Trainer:
         self.logger.info(f'Training Flora on {args.task_name} dataset.')
         ##### ---- Task ---- #####
         self.load_task()
+        self._prepare_expert_competence()
         ##### ---- Load Data ---- #####
         self.load_data()
         ##### ---- Initialize MappingNet and Optimizer---- #####
@@ -29,12 +31,57 @@ class Trainer:
         self.num_classes, self.unseen_classes, self.seen_classes, self.train_label_dict, self.test_zsl_label_dict, self.test_gzsl_label_dict = utils.task_definition(self.args.task_name)
         self.logger.info(f'Loading task done.')
 
+    @staticmethod
+    def _one_hot_dict(classes):
+        label_dict = {}
+        for idx, class_id in enumerate(classes):
+            row = [0] * len(classes)
+            row[idx] = 1
+            label_dict[class_id] = row
+        return label_dict
+
+    def _prepare_expert_competence(self):
+        """Restrict a masked expert to classes it has sufficient body parts to judge."""
+        self.train_classes = list(self.seen_classes)
+        self.eval_unseen_classes = list(self.unseen_classes)
+        self.competence_active = False
+        if self.args.mask_mode == 'none':
+            return
+        allowed = load_competence_classes(
+            getattr(self.args, 'competence_path', None), self.args.mask_mode, self.num_classes
+        )
+        if allowed is None:
+            self.logger.info(f"No competence entry for mask_mode={self.args.mask_mode}; using all classes.")
+            return
+        allowed_set = set(allowed)
+        self.train_classes = [c for c in self.seen_classes if c in allowed_set]
+        self.eval_unseen_classes = [c for c in self.unseen_classes if c in allowed_set]
+        if not self.train_classes:
+            raise ValueError("Competence filter leaves no training classes for mask '{}'".format(self.args.mask_mode))
+        if not self.eval_unseen_classes:
+            raise ValueError("Competence filter leaves no unseen classes for mask '{}'".format(self.args.mask_mode))
+        if self.args.setting != 'ZSL':
+            raise NotImplementedError(
+                "Competence-filtered experts currently support setting=ZSL only; "
+                "the GZSL domain gate has not been defined on a restricted class set."
+            )
+        self.train_label_dict = self._one_hot_dict(self.train_classes)
+        self.test_zsl_label_dict = self._one_hot_dict(self.eval_unseen_classes)
+        self.competence_active = True
+        self.logger.info(
+            "Competence filter '{}': {} seen classes for training, {} unseen classes for evaluation.".format(
+                self.args.mask_mode, len(self.train_classes), len(self.eval_unseen_classes)
+            )
+        )
+
     def load_data(self):
         Feeder = utils.import_class(self.args.feeder)
         self.data_loader = dict()
-        self.data_loader['train'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.train_batch_size, split_type='train', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
+        train_allowed = self.train_classes if self.competence_active else None
+        zsl_allowed = self.eval_unseen_classes if self.competence_active else None
+        self.data_loader['train'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.train_batch_size, split_type='train', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage, allowed_classes=train_allowed)
         self.logger.info(f'Loading Training dataloader done.')
-        self.data_loader['test_zsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_zsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
+        self.data_loader['test_zsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_zsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage, allowed_classes=zsl_allowed)
         self.logger.info(f'Loading ZSL Testing dataloader done.')
         self.data_loader['test_gzsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_gzsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
         self.logger.info(f'Loading GZSL Testing dataloader done.')
@@ -57,21 +104,41 @@ class Trainer:
             self.args.mixed_weights = self.args.mixed_weights[1]
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
-        # load semantcis prototypes
         semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2)
-        # load seen & unseen semantics similarity
-        semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
-        self.text_similarity = F.cosine_similarity(semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1)  # (60, 60)
-        self.topk_similarity_indices = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).indices[:, 1:]  # (60, topk) except itself
-        self.topk_similarity_values = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).values[:, 1:]  # (60, topk)  except itself
-        # computing neighbor semantics
-        self.attuned_semantics = torch.zeros(semantic_embeddings.size(), device=semantic_embeddings.device)  # seen+unseen token 768*2
-        for k in range(self.args.topk):
-            topi_semantics = torch.zeros(self.attuned_semantics.size(),device=semantic_embeddings.device)  # seen+unseen token 768*2
-            for i in range(self.attuned_semantics.shape[0]):
-                topi_semantics[i] = (self.topk_similarity_values[i, k] * semantic_embeddings[self.topk_similarity_indices[i, k], :, :]).unsqueeze(0)
-            self.attuned_semantics += self.args.mixed_weights / self.args.topk * topi_semantics  # seen+unseen token 768*2
-        self.attuned_semantics += semantic_embeddings # seen+unseen token 768*2
+        if self.competence_active:
+            # Build the semantic neighborhood only inside this expert's
+            # competent classes; otherwise an upper-body expert could still
+            # borrow context from a leg-dominant class it is not meant to judge.
+            allowed_ids = sorted(set(self.train_classes) | set(self.eval_unseen_classes))
+            allowed = torch.tensor(allowed_ids, dtype=torch.long, device=semantic_embeddings.device)
+            scoped_embeddings = semantic_embeddings[allowed]  # (M, token, 768*2)
+            scoped_mean = scoped_embeddings.mean(1)
+            similarity = F.cosine_similarity(scoped_mean.unsqueeze(1), scoped_mean.unsqueeze(0), dim=-1)
+            k = self.args.topk
+            if k >= len(allowed_ids):
+                raise ValueError("topk={} must be smaller than competent class count {}".format(k, len(allowed_ids)))
+            topk_values, topk_indices = torch.topk(similarity, k=k + 1, dim=-1)
+            topk_values, topk_indices = topk_values[:, 1:], topk_indices[:, 1:]
+            attuned_scoped = scoped_embeddings.clone()
+            neighbor_part = torch.zeros_like(scoped_embeddings)
+            for j in range(k):
+                neighbor_part += (self.args.mixed_weights / k) * topk_values[:, j].view(-1, 1, 1) * scoped_embeddings[topk_indices[:, j]]
+            attuned_scoped = attuned_scoped + neighbor_part
+            self.attuned_semantics = semantic_embeddings.clone()
+            self.attuned_semantics[allowed] = attuned_scoped
+        else:
+            # Original Flora neighbor-aware semantics over all 60 classes.
+            semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
+            self.text_similarity = F.cosine_similarity(semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1)  # (60, 60)
+            self.topk_similarity_indices = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).indices[:, 1:]  # (60, topk) except itself
+            self.topk_similarity_values = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).values[:, 1:]  # (60, topk)  except itself
+            self.attuned_semantics = torch.zeros(semantic_embeddings.size(), device=semantic_embeddings.device)
+            for k in range(self.args.topk):
+                topi_semantics = torch.zeros(self.attuned_semantics.size(),device=semantic_embeddings.device)
+                for i in range(self.attuned_semantics.shape[0]):
+                    topi_semantics[i] = (self.topk_similarity_values[i, k] * semantic_embeddings[self.topk_similarity_indices[i, k], :, :]).unsqueeze(0)
+                self.attuned_semantics += self.args.mixed_weights / self.args.topk * topi_semantics
+            self.attuned_semantics += semantic_embeddings
         self.logger.info(f'Attuned Semantics Successfully.')
 
     def train_learning_phase(self):
@@ -83,7 +150,7 @@ class Trainer:
             label_idx = label_idx.cuda() # (bs, )
             true_label_array = torch.tensor([self.train_label_dict[l.item()] for l in label_idx]).cuda()
             # train
-            metrics = self.mapping_model.forward_phase1(gt_motion, self.attuned_semantics, self.seen_classes, torch.argmax(true_label_array, dim=1))  # (bs, 2, 16, 512)
+            metrics = self.mapping_model.forward_phase1(gt_motion, self.attuned_semantics, self.train_classes, torch.argmax(true_label_array, dim=1))  # (bs, 2, 16, 512)
             # Combined loss
             loss = metrics['loss']
             loss_mu = metrics['loss_mu']
@@ -119,7 +186,7 @@ class Trainer:
             true_label_array = torch.tensor([self.train_label_dict[l.item()] for l in label_idx]).cuda()
             true_label_array_contrastive = torch.tensor([self.train_label_dict[l.item()] for l in label_idx_contrastive]).cuda()
             # train
-            metrics = self.mapping_model.forward_phase2(gt_motion, gt_motion_contrastive, torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1), self.seen_classes, self.attuned_semantics)
+            metrics = self.mapping_model.forward_phase2(gt_motion, gt_motion_contrastive, torch.argmax(true_label_array, dim=1), torch.argmax(true_label_array_contrastive, dim=1), self.train_classes, self.attuned_semantics)
             # Combined loss
             loss = metrics['loss']
             loss_fm = metrics['loss_flow_matching']
@@ -166,7 +233,7 @@ class Trainer:
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
                 true_label_array = torch.tensor([self.test_zsl_label_dict[l.item()] for l in label_idx]).cuda()
                 # calculate accuracy -- velocity error
-                res_dis = self.mapping_model.predict_zsl(gt_motion, self.unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
+                res_dis = self.mapping_model.predict_zsl(gt_motion, self.eval_unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
                 labels = torch.argmax(true_label_array, dim=1)
                 predictions = res_dis['predictions_idx']  # (bs,)
                 mse_errors.append(res_dis['mse_error'].detach().float().cpu())
@@ -264,7 +331,7 @@ class Trainer:
         }, checkpoint_path)
 
         if split == 'zsl':
-            classes = np.asarray(self.unseen_classes, dtype=np.int64)
+            classes = np.asarray(self.eval_unseen_classes, dtype=np.int64)
         else:
             classes = np.arange(self.num_classes, dtype=np.int64)
         scores_path = os.path.join(self.args.out_dir, f'{split}_scores.npz')

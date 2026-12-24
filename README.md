@@ -253,9 +253,12 @@ python main.py --config configs/synse/ntu60_xsub_unseen5.yaml --low-shot --perce
 
 This branch adds raw-coordinate body-part masking (`--mask-mode`), best-epoch
 checkpoint / per-class score export, and a top-k rerank evaluator for the
-full-skeleton → part-expert pilot. See [ROBUST_PARTS.md](ROBUST_PARTS.md) for
-the exact commands and which assets are needed. The two-expert pilot can be run
-from the repository root with `python tools/run_ntu60_pilot.py`.
+full-skeleton → part-expert pilot. The new experiment also supports a
+`--competence-path semantics/ntu60_competence.json`: a masked expert only
+trains and scores on classes whose necessary body parts are visible. See
+[ROBUST_PARTS.md](ROBUST_PARTS.md) for the exact commands and which assets are
+needed. The two-expert pilot can be run from the repository root with
+`python tools/run_ntu60_pilot.py`.
 
 ## Acknowledgements
 This repo is based on [Shift-GCN](https://github.com/kchengiva/Shift-GCN), [CrossFlow](https://github.com/qihao067/CrossFlow), [STAR](https://github.com/cseeyangchen/STAR), [Neuron](https://github.com/cseeyangchen/Neuron), and [TDSM](https://github.com/KAIST-VICLab/TDSM). Part of the pre-trained skeleton features is derived from [SynSE](https://github.com/skelemoa/synse-zsl) and [SA-DAVE](https://github.com/pha123661/SA-DVAE). The semantics for the NTU-series datasets are obtained from [SA-DAVE](https://github.com/pha123661/SA-DVAE)
