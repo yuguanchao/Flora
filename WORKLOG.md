@@ -281,7 +281,7 @@ python tools/evaluate_confidence_gate.py \
 - `ROBUST_PARTS.md`：补 seed2/3 命令与并行 GPU 用法。
 - `WORKLOG.md`（本文件）：从项目开始详细记录。
 
-### 下一步要做的（尚未完成）
+### 下一步要做的（已在下一节完成）
 
 seed 2 和 seed 3 必须**同时重新训练 full 和 upper**（不能用 seed 1 的 full），新输出放
 `output/seed_sweep/seed2/`、`output/seed_sweep/seed3/`；注意每次新 tmux 都 `conda activate flora1`。
@@ -301,7 +301,7 @@ CUDA_VISIBLE_DEVICES=0 python tools/evaluate_confidence_gate.py \
 
 seed 3 同理换 `--seed 3`、输出目录 `seed3`、另一张卡 `CUDA_VISIBLE_DEVICES=1`。
 
-### 目前状态和结论（截至本日志）
+### 当时状态和结论（已被下一节的 seed2/3 结果更新）
 
 - 代码：远程分支最新 `af75a5f`；本地还有上一节列的未提交改动（包括本文件）。
 - seed 1 full 基线：**65.48%**。
@@ -320,3 +320,96 @@ seed 3 同理换 `--seed 3`、输出目录 `seed3`、另一张卡 `CUDA_VISIBLE_
 6. **`full recall@k` 不是准确率**；97.39% 的 top5 recall 只是候选覆盖，最终看 `rerank_acc`；
 7. 任何门控只能使用模型预测/分数；真值只在算指标时用；
 8. τ=0.005 是 seed1 扫描出的候选，不是已确认阈值；新 seed 必须冻结使用，不能重新挑最好。
+
+---
+
+## 2026-12-24｜5437c86 之后｜seed 2 / seed 3 多种子验证结果
+
+代码版本：`5437c86 add seed validation options and detailed experiment work log`。
+seed 2、seed 3 都**重新训练了 full 和 upper**，不是复用 seed 1 的 full；每张 3090 一个 seed。
+
+### 各 seed 的 full 基线与冻结门控结果
+
+主对照仍是 `top1_gate`（按 competence 是否覆盖 full 预测 top-1 触发）与
+`confidence gate` 的**冻结 τ=0.005**（不重新挑 τ）。
+
+| seed | full ZSL | top1_gate k2 rerank | top1_gate k2 net | confidence τ=0.005 rerank | 净增正确数 | 改判数 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 65.48% | 64.97% | -17 | 65.79% | +10 | 37 |
+| 2 | 64.18% | 63.32% | -28 | 64.14% | -1 | 50 |
+| 3 | 63.54% | 63.99% | +15 | 63.69% | +5 | 51 |
+| **均值** | **64.40%** | **64.09%** | **合计 -30** | **64.54%** | **合计 +14** | **138** |
+
+- 三个 seed 的 full 基线：65.48 / 64.18 / 63.54，本身有约 1.94pp 的种子波动。
+- `top1_gate` k2：seed1、seed2 都净亏，seed3 才 +15；三 seed 合计 -30 个正确样本，平均约 -0.30pp。
+  说明“competence 覆盖 full top1 就重排”的负结论稳定，不应再称为提升。
+- confidence 冻结 τ=0.005：seed1 +10、seed2 -1、seed3 +5；合计 +14 个正确样本，
+  平均从 64.40% 到 64.54%，**平均仅 +0.14pp**。虽然 2/3 seed 为正，但提升量比 seed 间基线波动小一个数量级，
+  且 138 次改判净 +14 很可能只是随机波动；不能作为“多 seed 验证通过”的强结论。
+- seed2 的完整 τ 扫描：τ=0.001/0.004 时 rerank 64.21%（+1），τ=0.005 变为 64.14%（-1），
+  τ=0.008/0.010 均为 -1/-3，τ≥0.015 明显转负（最低 -12）。
+- seed3 的完整 τ 扫描：这个小 seed 上所有显示阈值都是正（τ=0.001 +7，τ=0.005 +5，τ=0.008 +10，
+  τ≥0.01 约 +7~+9），说明 seed1 的“只有极小 τ 才有用”形状并不能在三个 seed 上稳定重复。
+- seed3 的 upper-only 诊断：在它有资格的 1644 个样本上，full 69.89%、upper 73.30%（单独诊断，不是门控结果）；
+  fixes=176、breaks=120、both_correct=1029、both_wrong=319。specialist 仍可能在自己子集上更强，
+  但这没有稳定转化为整体 top-1 提升。
+
+### 本次结论
+
+1. **没有任何一个设置在三 seed 上显示出显著、稳定的整体提升**。`top1_gate` 明确平均为负；
+   confidence τ=0.005 的三 seed 平均仅 +0.14pp（+14/9873 个样本）。
+2. seed3 的 confidence 所有 τ 都为正与 seed2 几乎全为负并存，说明效果很可能是 seed 依赖的噪声；
+   不能挑 seed3 再报告它。
+3. 若以现有结果决定下一步：**建议停止 upper-only 专家重排这条线**，不再扩缺肢专家。
+   如果只把它写进论文，最多能写成一个“competence 过滤 + 弱置信门控”的小型负/临界结果，
+   不能作为主贡献；若仍想确认，需要更多 seed 或独立验证，但预期收益远小于成本。
+4. WORKLOG 维护约定：以后每次 push 前在本节之后追加一条 commit 记录；作废结果不能重新引用。
+
+---
+
+## 2026-12-24｜working tree（5437c86 之后）｜competence lattice 第一步：missing_one_arm
+
+### 决定
+
+根据 3-seed 结果，upper-only 重排没有稳定收益；用户仍希望试更多专家（seed1），并同意
+**按候选 top1/top2 的 competence 路由**，而不是固定按置信度一层层换更少部位的专家。
+第一阶段先只加一个第三专家 `missing_one_arm`，专门接 full 不确定而 upper 无资格的候选对
+（即两个候选都属于 upper 的补集类）。更深的 n−2/subset 暂不做。
+
+### 本次代码改动（待提交）
+
+- `feeders/part_masks.py`：
+  - 新增 `missing_one_arm` mask。每条样本由 numpy RNG 在两个 arm mask 中随机选一个：
+    left `[4,5,6,7,21,22]` 或 right `[8,9,10,11,23,24]`；
+  - 经过 `utils.init_seed(seed)` 后，种子固定则 mask 选择可复现；
+  - 其他已有 mask 未改。
+- `semantics/ntu60_competence.json`：新增 `missing_one_arm` 条目，**临时 competence = upper_only 的补集**，
+  共 15 类 `[5,7,8,15,16,23,24,25,26,41,42,50,56,58,59]`（seen 9 类、unseen 6 类
+  `[5,15,42,56,58,59]`）。这是 routing partition 的第一版，不是严格的“缺任意臂仍可判”语义证明；
+  upper 能判的类不交给它。后续要按 per-class audit 调整。
+- `ROBUST_PARTS.md`：补 `missing_one_arm` 训练命令和说明。
+- `WORKLOG.md`：本节及上一节 seed2/3 结果记录（还没 push）。
+
+### 本地验证
+
+- mask 单元测试通过：每行只遮一个 arm，原数组不被修改，同一 numpy seed 重放结果一致；
+- 2 轮 `missing_one_arm` raw smoke（本地 RTX 3050）exit 0：
+  - `Competence filter 'missing_one_arm': 9 seen classes for training, 6 unseen classes for evaluation.`
+  - train kept 6026/32070；test_zsl 全部 3291 行；
+  - 保存 `zsl_scores.npz`: `error (3291,6)`, `classes [5,15,42,56,58,59]`, `label_class` 齐全，1647/3291 真值在资格集内；
+  - 2轮 16.82% 是随机 smoke，不是结果。
+- smoke 输出已清理。**正式 missing_one_arm seed1 尚未训练**。
+
+### 下一步（尚未完成）
+
+服务器拉取本次提交后，用 seed1 训练第三专家：
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode missing_one_arm --seed 1 \
+  --out-dir output/lattice_seed1/missing_one_arm
+```
+
+得到分数后再做 competence-lattice 路由：对 full top1/top2 检查每个专家是否合格
+（候选两类都要在其 classes 中），按各专家校准后的相对 margin 选择；没有合格专家回退 full。
+目前**尚未实现最终路由/校准脚本，也尚未把它用于结果**；不要提前称有提升。

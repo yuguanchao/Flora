@@ -6,6 +6,11 @@
       "visible": ["head", "torso", "left_arm", "right_arm"],
       "rule": "Strict: keep a class only when its motion caption is decidable from head/torso/arms. Exclude if the caption needs a foot, leg, knee, hip, or whole-body posture. Ambiguous captions are excluded (full-only).",
       "eligible_classes": [0, 1, 2, 3, 4, 6, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 57]
+    },
+    "missing_one_arm": {
+      "visible": ["head", "torso", "one arm (left or right masked at random)", "both legs"],
+      "rule": "Provisional three-expert lattice pilot: complement of upper_only, i.e. the classes the upper expert is not allowed to arbitrate. The missing-one-arm expert still sees both legs. This is a provisional routing partition, not a strict per-joint necessity proof; audit per class before paper claims.",
+      "eligible_classes": [5, 7, 8, 15, 16, 23, 24, 25, 26, 41, 42, 50, 56, 58, 59]
     }
   }
 }

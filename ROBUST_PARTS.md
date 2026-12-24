@@ -126,7 +126,7 @@ CUDA_VISIBLE_DEVICES=0 python tools/evaluate_confidence_gate.py \
 # seed 3 换 CUDA_VISIBLE_DEVICES=1，输出目录换成 seed3
 ```
 
-## 3. 其他缺部位专家（第一轮有信号后再开）
+## 3. 其他缺部位专家 / competence lattice 探索
 
 同一份 Config 通过 `--mask-mode` 切换：
 
@@ -138,6 +138,7 @@ missing_right_arm    mask [8,9,10,11,23,24]
 missing_left_leg     mask [12,13,14,15]
 missing_right_leg    mask [16,17,18,19]
 missing_upper_body   mask 上半身，只留下脊柱基座+髋+腿
+missing_one_arm      随机遮左臂或右臂（同一个 side-agnostic expert；numpy seed 固定）
 ```
 
 例如：
@@ -147,7 +148,26 @@ python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
   --mask-mode missing_left_arm --out-dir output/robust/ntu60_unseen12_missing_left_arm
 ```
 
-推理时“按样本选最自信专家”尚未默认启用：不同专家的速度误差尺度不同，直接比 MSE 或 softmax confidence 不可靠，需要先在验证类/验证集上校准。先看 top-k 重排是否站住。
+推理时“按样本选最自信专家”尚未成为主结果：不同专家的速度误差尺度不同，直接比 MSE 或 softmax confidence 不可靠，需要校准。
+
+### 第三专家 missing_one_arm 的第一版设定（探索）
+
+- `missing_one_arm`：每条样本随机遮左臂或右臂，在 `utils.init_seed(seed)` 后由 numpy RNG 决定；训练/测试都会这样遮。
+  它相当于一个 side-agnostic 缺臂专家。
+- 临时 competence 条目取 `upper_only` 的**补集** 15 类
+  `[5,7,8,15,16,23,24,25,26,41,42,50,56,58,59]`；其中 seen 9 类、unseen 6 类
+  `[5,15,42,56,58,59]`。这不是严格的“任意缺臂仍可判”语义证明，而是第一版 routing partition：
+  upper 无资格的类交给保留双腿和一条手臂的专家。
+- seed1 训练命令（在服务器 `flora1` 下）：
+
+```bash
+python main.py --config configs/robust/ntu60_xsub_unseen12_raw.yaml \
+  --mask-mode missing_one_arm --seed 1 \
+  --out-dir output/lattice_seed1/missing_one_arm
+```
+
+训练完会得到全 3291 行的 6 列误差矩阵（classes=`[5,15,42,56,58,59]`）。
+多专家 lattice 路由/校准脚本将在看到它的分数分布后接入，当前还没有把第三专家用于最终决策。
 
 ## 4. 数据和运行环境
 

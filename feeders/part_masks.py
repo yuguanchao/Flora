@@ -30,12 +30,21 @@ NTU_MASKS = {
     "missing_upper_body": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24],
 }
 
+# Side-agnostic single-arm mask: each sample randomly loses either the left or
+# the right arm (using the numpy RNG seeded by utils.init_seed).  This is a
+# data-augmentation mask for one expert that has seen both types of loss.
+ONE_ARM_RANDOM_MODE = "missing_one_arm"
+ONE_ARM_CHOICES = {
+    "left": NTU_MASKS["missing_left_arm"],
+    "right": NTU_MASKS["missing_right_arm"],
+}
+
 
 def validate_mask_mode(mask_mode):
-    if mask_mode not in NTU_MASKS:
+    if mask_mode not in NTU_MASKS and mask_mode != ONE_ARM_RANDOM_MODE:
         raise ValueError(
             "Unknown mask_mode {!r}. Choose from: {}".format(
-                mask_mode, ", ".join(NTU_MASKS)
+                mask_mode, ", ".join(list(NTU_MASKS) + [ONE_ARM_RANDOM_MODE])
             )
         )
 
@@ -46,6 +55,23 @@ def apply_part_mask_array(data, mask_mode):
     if mask_mode == "none":
         return data
     masked = np.array(data, copy=True)
+    if mask_mode == ONE_ARM_RANDOM_MODE:
+        if masked.ndim != 5 or masked.shape[3] != 25:
+            raise ValueError(
+                "Expected [N, C, T, 25, M] after reshape, got {}".format(masked.shape)
+            )
+        n = masked.shape[0]
+        side = np.random.randint(0, 2, size=n)
+        for arm_idx, arm_name in enumerate(("left", "right")):
+            rows = np.flatnonzero(side == arm_idx)
+            if len(rows) == 0:
+                continue
+            joints = ONE_ARM_CHOICES[arm_name]
+            # rows: (n_rows, 1), joints: (1, n_joints); the middle slices are
+            # full axes C,T,M.  Assigning scalar zero modifies the original
+            # masked array via advanced indexing.
+            masked[rows[:, None], :, :, joints, :] = 0.0
+        return masked
     joints = NTU_MASKS[mask_mode]
     if masked.ndim != 5 or masked.shape[3] != 25:
         raise ValueError(
