@@ -48,11 +48,16 @@ python tools/run_ntu60_pilot.py --skip-full --full-out output/robust/ntu60_unsee
 - `configs/robust/ntu60_xsub_unseen12_raw.yaml` 新增 `competence_path: semantics/ntu60_competence.json`。
 - `upper_only` 的可见部位为头/躯干/双臂；只保留动作 caption 不需要脚、腿、膝、髋或全身的类。
 - 在 NTU-60 48/12 上启用后，upper 专家用 **39 个 seen 类**训练（原 48），
-  ZSL 只在 **6 个有资格的 unseen 类** 上评估：`brush hair, clapping, tear up paper, sneeze/cough, nausea/vomiting, pushing`。
+  只对这 **6 个有资格的 unseen 类**作为候选打分：`brush hair, clapping, tear up paper, sneeze/cough, nausea/vomiting, pushing`。
 - 这 6 个类对应的原始 0-based 类 id 是 `[3, 9, 12, 40, 47, 51]`；完整列表在
   `semantics/ntu60_competence.json`。
-- 推理时 `evaluate_rerank.py` 只在 full top-k 中**属于这 6 个类的候选**里用 upper 误差重排；
-  如果 top-k 里没有有资格的候选，就保留 full 的结果。
+- **防泄漏协议**：upper 必须对全部 3291 个 unseen 测试样本都计算这 6 个候选的误差；不能按真值只测 1644 个。
+  单独报告 `expert_zsl_acc` 时只统计真值落在这 6 类的 1644 个样本（诊断用），但推理门控只看模型预测：
+  主门控 `top1_gate` 只在 **full 的 top-1 预测类别** 属于这 6 类时，才在 full top-k 中属于这 6 类的候选里用 upper 误差重排；
+  否则（或 top-k 中无有资格候选）保持 full。另打印 `any_eligible`（只要 top-k 有合格候选就重排）作为诊断，不是主协议。
+- **旧版评估有数据泄漏，已作废**：上一版训练脚本把 ZSL 测试集也按真值类别过滤到了 1644 行，
+  导致实际只在“真值属于 upper 有资格的类”的样本上重排。那个 `66.79%` 不能当结果；新版 `evaluate_rerank.py`
+  会直接拒绝 `expert rows != full rows` 的分数文件。必须用修复后的代码重新生成 upper 的 `zsl_scores.npz`。
 - 其他 mask（缺左/右臂、缺腿）**暂时没有 competence 条目**，会回退成以前的全类训练；
   原因是 NTU-60 文本只写 hand/foot 不分左右，左右特异性要先用 seen 骨架的运动能量或改成
   side-agnostic 的 missing-one-arm/leg 方案再定。
@@ -65,20 +70,21 @@ python tools/run_ntu60_pilot.py --skip-full --full-out output/robust/ntu60_unsee
 - `run.log`：训练日志；
 - `best_zsl.pt`：最好 ZSL epoch 的可训练参数（不是完整 CLIP/Shift-GCN 权重）；
 - `zsl_scores.npz`：
-  - `error`: 完整专家是 `[3291, 12]`；启用 competence 的专家是 `[N_exp, C_exp]`（upper 是 `[1644, 6]`），
+  - `error`: 完整专家是 `[3291, 12]`；启用 competence 的专家是 `[3291, 6]`（所有测试样本，只是候选列更少），
     每一列是一个它**有资格判的** unseen 类的误差，越小越像；
-  - `label`: 每个样本在 `classes` 里的列下标；
+  - `label`: 每个样本在 `classes` 里的列下标；若真值不属于 expert 的候选列，对应值为 `-1`（仅作占位）；
+  - `label_class`: 每个样本的真实 NTU 类别 id（0-based），full 与 expert 必须一致；
   - `classes`: 每列对应的原始 NTU 类别 id（upper 为 `[3,9,12,40,47,51]`）；
-  - `index`: 该样本在**未过滤的 ZSL 顺序**中的位置（本机 full 为 0..3290，upper 只是其中 1644 个），
-    用来把过滤后的 expert 行与 full 行对齐。
+  - `index`: 未过滤的 ZSL 测试顺序，full 与 expert 都必须覆盖 0..3290。
 
 `evaluate_rerank.py` 会打印：
 
 - `full_zsl_acc`：完整骨架专家 top-1；
 - `expert_zsl_acc`：upper 专家在自己有资格判的 6 个 unseen 类（1644 个样本）上的 top-1；
-- `expert_fixes` / `expert_breaks`：只在 expert 有分数行的样本上统计；
-- 对每个 `k`：`full_recall_at_k`（真类是否在完整骨架前 k 个候选中）和 `rerank_acc`
-  （只在 top-k ∩ expert 有资格的类里用 upper 误差重排；没有有资格候选就回退 full）；其他样本保持 full。
+- `expert_fixes` / `expert_breaks`：在真值属于 expert 候选集的 1644 个样本上，upper 单独预测相对 full 的修正/破坏；
+- 主表 `cascade_top1_gate`：对每个 `k` 给 `full_recall_at_k`、`rerank_acc`、`changed_predictions`、`net_correct_samples_vs_full`。
+  gate 只看 full 的 top-1 是否属于 expert 有资格的类，不使用真值决定是否启用 expert；
+- 另一个表 `cascade_any_eligible_diagnostic` 仅作诊断，不能当主协议。
 
 `full_recall_at_k` 是重排的天花板。`conditional_acc_given_recalled` 仅用于诊断，不能当最终结果。
 

@@ -66,7 +66,6 @@ class Trainer:
                 "the GZSL domain gate has not been defined on a restricted class set."
             )
         self.train_label_dict = self._one_hot_dict(self.train_classes)
-        self.test_zsl_label_dict = self._one_hot_dict(self.eval_unseen_classes)
         self.competence_active = True
         self.logger.info(
             "Competence filter '{}': {} seen classes for training, {} unseen classes for evaluation.".format(
@@ -78,10 +77,12 @@ class Trainer:
         Feeder = utils.import_class(self.args.feeder)
         self.data_loader = dict()
         train_allowed = self.train_classes if self.competence_active else None
-        zsl_allowed = self.eval_unseen_classes if self.competence_active else None
         self.data_loader['train'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.train_batch_size, split_type='train', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage, allowed_classes=train_allowed)
         self.logger.info(f'Loading Training dataloader done.')
-        self.data_loader['test_zsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_zsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage, allowed_classes=zsl_allowed)
+        # Important: ZSL test must contain EVERY unseen-class sample.  A
+        # competence-filtered expert only restricts its candidate class columns;
+        # it may not know which samples are "eligible" from the ground-truth label.
+        self.data_loader['test_zsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_zsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
         self.logger.info(f'Loading ZSL Testing dataloader done.')
         self.data_loader['test_gzsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_gzsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
         self.logger.info(f'Loading GZSL Testing dataloader done.')
@@ -223,33 +224,44 @@ class Trainer:
 
     def test_zsl(self, nb_iter):
         self.mapping_model.eval()
-        total_samples = 0
-        correct_predictions = 0
         mse_errors = []
-        label_list = []
+        raw_label_list = []
         index_list = []
         for batch_idx, (gt_motion, label_idx, _, _, sample_index) in enumerate(self.zsl_loader):
             with torch.no_grad():
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
-                true_label_array = torch.tensor([self.test_zsl_label_dict[l.item()] for l in label_idx]).cuda()
-                # calculate accuracy -- velocity error
-                res_dis = self.mapping_model.predict_zsl(gt_motion, self.eval_unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
-                labels = torch.argmax(true_label_array, dim=1)
-                predictions = res_dis['predictions_idx']  # (bs,)
+                # Scores are computed for ALL unseen samples, including samples
+                # whose true class is outside this expert's competent set.
+                # Otherwise the test-time gate would implicitly know the label.
+                res_dis = self.mapping_model.predict_zsl(gt_motion, self.eval_unseen_classes, self.attuned_semantics, None)
                 mse_errors.append(res_dis['mse_error'].detach().float().cpu())
-                label_list.append(labels.detach().long().cpu())
+                raw_label_list.append(label_idx.detach().long().cpu())
                 index_list.append(sample_index.detach().long().cpu())
-                correct_predictions += (predictions == labels).sum().item()
-                total_samples += gt_motion.size(0)
-        accuracy_zsl = 100 * correct_predictions / total_samples
+        errors = torch.cat(mse_errors, dim=0).numpy()
+        raw_labels = torch.cat(raw_label_list, dim=0).numpy()
+        indices_all = torch.cat(index_list, dim=0).numpy()
+        eval_classes = np.asarray(self.eval_unseen_classes, dtype=np.int64)
+        pred_raw = eval_classes[errors.argmin(axis=1)]
+        eligible = np.isin(raw_labels, eval_classes)
+        # Diagnostic standalone accuracy: only on samples whose true class is in
+        # the expert's competent candidate set.  It is NOT used by the cascade.
+        accuracy_zsl = 100.0 * float((pred_raw[eligible] == raw_labels[eligible]).mean()) if eligible.any() else 0.0
         # update best accuracy and keep the score matrix for reranking analysis
         if accuracy_zsl > self.best_accuracy[0]:
             self.best_accuracy[0] = accuracy_zsl
-            errors = torch.cat(mse_errors, dim=0).numpy()
-            labels_all = torch.cat(label_list, dim=0).numpy()
-            indices_all = torch.cat(index_list, dim=0).numpy()
-            self._save_artifacts('zsl', errors, labels_all, accuracy_zsl, nb_iter, indices_all)
-        self.logger.info(f"Iter {nb_iter}: ZSL Accuracy: {accuracy_zsl:.2f}% ")
+            # `label` is the (possibly -1) position in this expert's candidate
+            # columns; `label_class` is always the raw NTU class id.
+            label_map = np.full(self.num_classes, -1, dtype=np.int64)
+            label_map[eval_classes] = np.arange(len(eval_classes), dtype=np.int64)
+            labels_all = label_map[raw_labels]
+            self._save_artifacts('zsl', errors, labels_all, accuracy_zsl, nb_iter, indices_all,
+                                 label_class=raw_labels)
+        if self.competence_active:
+            self.logger.info(
+                f"Iter {nb_iter}: ZSL Accuracy (competent subset, {int(eligible.sum())}/{len(raw_labels)} samples): {accuracy_zsl:.2f}%"
+            )
+        else:
+            self.logger.info(f"Iter {nb_iter}: ZSL Accuracy: {accuracy_zsl:.2f}% ")
         self.mapping_model.train()
 
     def test_gzsl(self, nb_iter):
@@ -305,7 +317,7 @@ class Trainer:
             self._save_artifacts('gzsl', errors, label_statistics, harmonic_mean, nb_iter)
         self.mapping_model.train()
 
-    def _save_artifacts(self, split, errors, labels, accuracy, nb_iter, indices=None):
+    def _save_artifacts(self, split, errors, labels, accuracy, nb_iter, indices=None, label_class=None):
         """Save trainable expert weights and per-class errors at the best epoch.
 
         ``errors`` has one row per test sample.  ZSL columns follow
@@ -344,6 +356,8 @@ class Trainer:
         )
         if indices is not None:
             payload['index'] = indices.astype(np.int64)
+        if label_class is not None:
+            payload['label_class'] = label_class.astype(np.int64)
         np.savez_compressed(scores_path, **payload)
         self.logger.info(f"Saved best {split.upper()} checkpoint and scores to {self.args.out_dir}")
 
