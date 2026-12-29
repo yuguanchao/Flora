@@ -7,7 +7,6 @@ import os
 import pandas as pd
 from transformers import CLIPTextModel, CLIPTokenizer
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from .shiftgcn.shiftgcn import Model as ShiftGCNModel
 
 
 
@@ -132,8 +131,12 @@ class MappingNet(nn.Module):
         
         
     def load_pretrained_models(self):
-        # load shiftgcn model
-        if self.args.shiftgcn_checkpoint_path is not None:
+        # Only raw skeletons need the custom shift_cuda extension.
+        if not self.args.use_features:
+            if not self.args.shiftgcn_checkpoint_path:
+                raise ValueError("Raw skeleton input requires shiftgcn_checkpoint_path")
+            from .shiftgcn.shiftgcn import Model as ShiftGCNModel
+
             self.shiftgcn = ShiftGCNModel(num_class=self.args.num_class, num_point=self.args.num_point, num_person=self.args.num_person, graph=self.args.graph, graph_args=self.args.graph_args).to('cuda')
             self.shiftgcn.load_state_dict(torch.load(self.args.shiftgcn_checkpoint_path, map_location='cpu'))
             self.shiftgcn.requires_grad_(False)
