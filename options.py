@@ -34,6 +34,10 @@ def get_args_parser():
     parser.add_argument("--dit-layers", type=int, default=4, help="depth of DiT")
     parser.add_argument("--num-heads", type=int, default=4, help="DiT heads")
     parser.add_argument("--mlp-ratio", type=float, default=4.0, help="DiT mlp ratio")
+    parser.add_argument('--ccf', action='store_true', help='Replace phase-2 contrastive loss with candidate competition')
+    parser.add_argument('--ccf-negatives', type=int, default=3, help='Distinct seen negatives per skeleton')
+    parser.add_argument('--ccf-temperature', type=float, default=0.1, help='Temperature for negative MSE logits')
+    parser.add_argument('--ccf-weight', type=float, default=0.1, help='Candidate cross-entropy coefficient')
     parser.add_argument("--lambda-cfm", type=float, default=0.1, help="lambda for contrastive flow matching loss")
     parser.add_argument("--lambda-align", type=float, default=0.1, help="lambda for cross-vae alignment loss")
 

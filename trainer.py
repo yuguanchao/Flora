@@ -109,6 +109,10 @@ class Trainer:
     def train_deciding_phase(self):
         ###### ---- Phase 2: Open-form Flow Deciding ---- #####
         avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
+        if self.args.ccf:
+            self.logger.info(f"CCF negatives={self.args.ccf_negatives} temperature={self.args.ccf_temperature} weight={self.args.ccf_weight}")
+        margin_sum = win_sum = 0.
+        steps = 0
         for nb_iter in range(self.args.align_iter+ 1, self.args.total_iter+ 1):
             gt_motion, label_idx, gt_motion_contrastive, label_idx_contrastive, _ = next(self.train_loader_iter)
             gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
@@ -122,7 +126,13 @@ class Trainer:
             # Combined loss
             loss = metrics['loss'] 
             loss_fm = metrics['loss_flow_matching']
-            loss_fm_con = metrics['loss_flow_matching_contrastive']
+            if self.args.ccf:
+                loss_fm_con = metrics['loss_ccf']
+                margin_sum += metrics['ccf_margin'].item()
+                win_sum += metrics['ccf_win_rate'].item()
+            else:
+                loss_fm_con = metrics['loss_flow_matching_contrastive']
+            steps += 1
             self.optimizer_mapping.zero_grad()
             loss.backward()
             self.optimizer_mapping.step()
@@ -131,10 +141,15 @@ class Trainer:
             avg_fm_con += loss_fm_con.item()
             # print
             if nb_iter % self.args.print_iter ==  0 :
-                avg_loss /= self.args.print_iter
-                avg_fm /= self.args.print_iter
-                avg_fm_con /= self.args.print_iter
-                self.logger.info(f"Train Phase 3. Iter {nb_iter} : Loss. {avg_loss:.5f} \t Loss FM. {avg_fm:.5f} \t Loss FM Con. {avg_fm_con:.5f}")
+                msg = f"Train Phase 2. Iter {nb_iter} Loss {avg_loss/steps:.6f} FM {avg_fm/steps:.6f}"
+                if self.args.ccf:
+                    msg += (f" CCF {avg_fm_con/steps:.6f} Margin {margin_sum/steps:.6g}"
+                            f" CandidateWin {win_sum/steps:.2%}")
+                else:
+                    msg += f" FM Con {avg_fm_con/steps:.6f}"
+                self.logger.info(msg)
+                margin_sum = win_sum = 0.
+                steps = 0
                 avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
 
             # test

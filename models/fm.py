@@ -246,6 +246,42 @@ class MappingNet(nn.Module):
             'loss_recon': loss_recon,
         }         
     
+    def _candidate_flow(self, skeleton_embedding, labels, seen_classes, semantics):
+        # labels index the seen-only bank, not the global class IDs.
+        batch, count = labels.numel(), len(seen_classes)
+        k = self.args.ccf_negatives
+        if not 1 <= k < count:
+            raise ValueError(f"ccf_negatives must be between 1 and {count - 1}")
+        if not self.args.ccf_temperature > 0 or not self.args.ccf_weight >= 0:
+            raise ValueError("CCF requires positive temperature and nonnegative weight")
+
+        with torch.no_grad():
+            scores = torch.rand(batch, count, device=labels.device)
+            scores.scatter_(1, labels[:, None], -torch.inf)
+            negatives = scores.topk(k, dim=1).indices
+            candidates = torch.cat((labels[:, None], negatives), dim=1)
+            # As in predict_zsl, draw one text latent per class for this batch.
+            bank, _, _ = self.semantic_encoder(semantics[seen_classes])
+            text = bank[candidates.flatten()]
+            motion, _, _ = self.motion_encoder(skeleton_embedding)
+            times = self.time_step_sampler.sample_time(motion).repeat_interleave(k + 1)
+            motion = motion.repeat_interleave(k + 1, dim=0)
+            states = self.psi(times, text, motion)
+            targets = self.Dt_psi(times, text, motion)
+
+        predicted = self.velocity_predictor(states, times)
+        errors = (predicted - targets).square().mean((1, 2)).reshape(batch, k + 1)
+        fm = errors[:, 0].mean()
+        competition = F.cross_entropy(-errors / self.args.ccf_temperature, torch.zeros_like(labels))
+        margin = errors[:, 1:].detach().amin(dim=1) - errors[:, 0].detach()
+        return {
+            'loss': fm + self.args.ccf_weight * competition,
+            'loss_flow_matching': fm,
+            'loss_ccf': competition,
+            'ccf_margin': margin.mean(),
+            'ccf_win_rate': (margin > 0).float().mean(),
+        }
+
     def forward_phase2(self, skeleton_data, skeleton_data_contraastive, label_idx, label_idx_contrastive, seen_classes, attuned_semantics):
         # freeze Flow Matching model
         for p in self.velocity_predictor.parameters():
@@ -260,6 +296,8 @@ class MappingNet(nn.Module):
             p.requires_grad = False
         # prepare skeleton & semantics embedding
         skeleton_embedding, semantics_embedding = self.prepare_embedding(skeleton_data, seen_classes, label_idx, attuned_semantics)  # b token 256, b token 768*2
+        if self.args.ccf:
+            return self._candidate_flow(skeleton_embedding, label_idx, seen_classes, attuned_semantics)
         skeleton_embedding_contrastive, semantics_embedding_contrastive = self.prepare_embedding(skeleton_data_contraastive, seen_classes, label_idx_contrastive, attuned_semantics)  # b token 256, b token 768*2
         # encoders
         z0_text, _, _ = self.semantic_encoder(semantics_embedding)  # b token 768
