@@ -102,10 +102,31 @@ class Decoder(nn.Module):
         return x
 
 
+def class_alignment(labels, mu_s, logvar_s, mu_a, logvar_a):
+    """Equal weight per represented class; retain token and channel axes."""
+    classes, inverse, counts = torch.unique(labels, return_inverse=True, return_counts=True)
+    weights = F.one_hot(inverse, num_classes=classes.numel()).T.to(mu_s.dtype)
+    weights = weights / counts[:, None]
+
+    def average(x):
+        return (weights @ x.flatten(1)).reshape(-1, *x.shape[1:])
+
+    center = average(mu_s)
+    # Total variance = average posterior variance + variance of posterior means.
+    # Singleton classes have zero between-sample variance.
+    variance = average(logvar_s.exp() + (mu_s - center[inverse]).square())
+    std_s = variance.clamp_min(1e-12).sqrt()
+    # Each sample of a class has the same deterministic text parameters.
+    std_a = (0.5 * average(logvar_a)).exp()
+    return F.mse_loss(center, average(mu_a)), F.mse_loss(std_s, std_a)
+
+
 class MappingNet(nn.Module):
     def __init__(self, args):
         super(MappingNet, self).__init__()
         self.args = args
+        if not args.ccf and (args.ccf_keep_conflow or args.ccf_sampling != 'random'):
+            raise ValueError("--ccf-keep-conflow and semantic sampling require --ccf")
         self.sigma_min = args.sigma_min
         self.sigma_max = args.sigma_max
         # load pretrained models
@@ -231,8 +252,11 @@ class MappingNet(nn.Module):
         z0_text, mu_text, log_var_text = self.semantic_encoder(semantics_embedding)  # b token 768
         z1_ske, mu_ske, log_var_ske = self.motion_encoder(skeleton_embedding)  # b token 768
         # mu & logvar
-        loss_mu = F.mse_loss(mu_text, mu_ske, reduction='mean')  
-        loss_log_var = F.mse_loss(log_var_text, log_var_ske, reduction='mean') 
+        if self.args.cda:
+            loss_mu, loss_scale = class_alignment(label_idx, mu_ske, log_var_ske, mu_text, log_var_text)
+        else:
+            loss_mu = F.mse_loss(mu_text, mu_ske)
+            loss_scale = F.mse_loss(log_var_text, log_var_ske)
         # MSE reconstruction loss
         recon_loss_s2s = F.mse_loss(self.motion_decoder(z1_ske), skeleton_embedding, reduction='mean')  # MSE loss for skeleton
         recon_loss_t2t = F.mse_loss(self.semantic_decoder(z0_text), semantics_embedding, reduction='mean')  # MSE loss for text
@@ -240,16 +264,16 @@ class MappingNet(nn.Module):
         recon_loss_t2s = F.mse_loss(self.motion_decoder(z0_text), skeleton_embedding, reduction='mean')  # MSE loss for text to skeleton
         loss_recon = (recon_loss_s2s + recon_loss_t2t + recon_loss_s2t + recon_loss_t2s) / 4  # average MSE loss
         # total loss
-        total_loss = loss_recon + self.args.lambda_align * (loss_mu + loss_log_var)
+        total_loss = loss_recon + self.args.lambda_align * (loss_mu + loss_scale)
         
         return {
             'loss': total_loss,
             'loss_mu': loss_mu,
-            'loss_log_var': loss_log_var,
+            'loss_scale': loss_scale,
             'loss_recon': loss_recon,
         }         
     
-    def _candidate_flow(self, skeleton_embedding, labels, seen_classes, semantics):
+    def _candidate_flow(self, skeleton_embedding, labels, seen_classes, semantics, contrast=None):
         # labels index the seen-only bank, not the global class IDs.
         batch, count = labels.numel(), len(seen_classes)
         k = self.args.ccf_negatives
@@ -259,7 +283,11 @@ class MappingNet(nn.Module):
             raise ValueError("CCF requires positive temperature and nonnegative weight")
 
         with torch.no_grad():
+            # Consume identical random draws in V3/V4 to keep VAE samples paired.
             scores = torch.rand(batch, count, device=labels.device)
+            if self.args.ccf_sampling == 'semantic':
+                vectors = F.normalize(self.class_embeddings[seen_classes].mean(1), dim=-1)
+                scores = (vectors @ vectors.T)[labels]
             scores.scatter_(1, labels[:, None], -torch.inf)
             negatives = scores.topk(k, dim=1).indices
             candidates = torch.cat((labels[:, None], negatives), dim=1)
@@ -277,13 +305,24 @@ class MappingNet(nn.Module):
         fm = errors[:, 0].mean()
         competition = F.cross_entropy(-errors / self.args.ccf_temperature, torch.zeros_like(labels))
         margin = errors[:, 1:].detach().amin(dim=1) - errors[:, 0].detach()
-        return {
+        metrics = {
             'loss': fm + self.args.ccf_weight * competition,
             'loss_flow_matching': fm,
             'loss_ccf': competition,
             'ccf_margin': margin.mean(),
             'ccf_win_rate': (margin > 0).float().mean(),
         }
+        if contrast is not None:
+            other_skeleton, other_semantics = contrast
+            with torch.no_grad():
+                other_text, _, _ = self.semantic_encoder(other_semantics)
+                other_motion, _, _ = self.motion_encoder(other_skeleton)
+                other_target = self.Dt_psi(times[::k + 1], other_text, other_motion)
+            # Column zero is always the positive pair for each skeleton.
+            con = F.mse_loss(predicted[::k + 1], other_target)
+            metrics['loss_flow_matching_contrastive'] = con
+            metrics['loss'] = metrics['loss'] - self.args.lambda_cfm * con
+        return metrics
 
     def forward_phase2(self, skeleton_data, skeleton_data_contraastive, label_idx, label_idx_contrastive, seen_classes, attuned_semantics):
         # freeze Flow Matching model
@@ -300,7 +339,11 @@ class MappingNet(nn.Module):
         # prepare skeleton & semantics embedding
         skeleton_embedding, semantics_embedding = self.prepare_embedding(skeleton_data, seen_classes, label_idx, attuned_semantics)  # b token 256, b token 768*2
         if self.args.ccf:
-            return self._candidate_flow(skeleton_embedding, label_idx, seen_classes, attuned_semantics)
+            contrast = None
+            if self.args.ccf_keep_conflow:
+                contrast = self.prepare_embedding(
+                    skeleton_data_contraastive, seen_classes, label_idx_contrastive, attuned_semantics)
+            return self._candidate_flow(skeleton_embedding, label_idx, seen_classes, attuned_semantics, contrast)
         skeleton_embedding_contrastive, semantics_embedding_contrastive = self.prepare_embedding(skeleton_data_contraastive, seen_classes, label_idx_contrastive, attuned_semantics)  # b token 256, b token 768*2
         # encoders
         z0_text, _, _ = self.semantic_encoder(semantics_embedding)  # b token 768

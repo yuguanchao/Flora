@@ -12,6 +12,7 @@ class Trainer:
         self.logger = utils.get_logger(self.args.out_dir)
         self.logger.info(f'Training Flora on {args.task_name} dataset.')
         ##### ---- Task ---- #####
+        self.logger.info(f"seed={args.seed} CDA={args.cda} lambda_align={args.lambda_align} lambda_cfm={args.lambda_cfm}")
         self.load_task()
         ##### ---- Load Data ---- #####
         self.load_data()
@@ -76,6 +77,7 @@ class Trainer:
     def train_learning_phase(self):
         ###### ---- Phase 1: Neighbor-aware Semantic Learning ---- #####
         avg_loss, avg_mu, avg_logvar, avg_recon = 0., 0., 0., 0.
+        scale_name = "class_std" if self.args.cda else "logvar"
         for nb_iter in range(1, self.args.align_iter+ 1):
             gt_motion, label_idx, _, _,  _ = next(self.train_loader_iter)
             gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
@@ -86,7 +88,7 @@ class Trainer:
             # Combined loss
             loss = metrics['loss']
             loss_mu = metrics['loss_mu']
-            loss_logvar = metrics['loss_log_var']
+            loss_logvar = metrics['loss_scale']
             loss_recon = metrics['loss_recon']
             self.optimizer_mapping.zero_grad()
             loss.backward()
@@ -101,7 +103,7 @@ class Trainer:
                 avg_mu /= self.args.print_iter
                 avg_logvar /= self.args.print_iter
                 avg_recon /= self.args.print_iter
-                self.logger.info(f"Train Phase 1. Iter {nb_iter} : Loss. {avg_loss:.5f} \t Loss_mu. {avg_mu:.5f} \t Loss_logvar. {avg_logvar:.5f} \t Loss_Recon. {avg_recon:.5f}")
+                self.logger.info(f"Train Phase 1. Iter {nb_iter} : Loss. {avg_loss:.5f} \t Loss_mu. {avg_mu:.5f} \t Loss_{scale_name}. {avg_logvar:.5f} \t Loss_Recon. {avg_recon:.5f}")
                 avg_loss, avg_mu, avg_logvar, avg_recon = 0., 0., 0., 0.
         self.logger.info(f'Phase 1: Neighbor-aware Semantic Learning Done.')
 
@@ -110,8 +112,8 @@ class Trainer:
         ###### ---- Phase 2: Open-form Flow Deciding ---- #####
         avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
         if self.args.ccf:
-            self.logger.info(f"CCF negatives={self.args.ccf_negatives} temperature={self.args.ccf_temperature} weight={self.args.ccf_weight}")
-        margin_sum = win_sum = 0.
+            self.logger.info(f"CCF sampling={self.args.ccf_sampling} keep_conflow={self.args.ccf_keep_conflow} negatives={self.args.ccf_negatives} temperature={self.args.ccf_temperature} weight={self.args.ccf_weight}")
+        ccf_sum = margin_sum = win_sum = 0.
         steps = 0
         for nb_iter in range(self.args.align_iter+ 1, self.args.total_iter+ 1):
             gt_motion, label_idx, gt_motion_contrastive, label_idx_contrastive, _ = next(self.train_loader_iter)
@@ -127,28 +129,27 @@ class Trainer:
             loss = metrics['loss'] 
             loss_fm = metrics['loss_flow_matching']
             if self.args.ccf:
-                loss_fm_con = metrics['loss_ccf']
+                ccf_sum += metrics['loss_ccf'].item()
                 margin_sum += metrics['ccf_margin'].item()
                 win_sum += metrics['ccf_win_rate'].item()
-            else:
-                loss_fm_con = metrics['loss_flow_matching_contrastive']
+            if 'loss_flow_matching_contrastive' in metrics:
+                avg_fm_con += metrics['loss_flow_matching_contrastive'].item()
             steps += 1
             self.optimizer_mapping.zero_grad()
             loss.backward()
             self.optimizer_mapping.step()
             avg_loss += loss.item()
             avg_fm += loss_fm.item()
-            avg_fm_con += loss_fm_con.item()
             # print
             if nb_iter % self.args.print_iter ==  0 :
                 msg = f"Train Phase 2. Iter {nb_iter} Loss {avg_loss/steps:.6f} FM {avg_fm/steps:.6f}"
                 if self.args.ccf:
-                    msg += (f" CCF {avg_fm_con/steps:.6f} Margin {margin_sum/steps:.6g}"
+                    msg += (f" CCF {ccf_sum/steps:.6f} Margin {margin_sum/steps:.6g}"
                             f" CandidateWin {win_sum/steps:.2%}")
-                else:
+                if not self.args.ccf or self.args.ccf_keep_conflow:
                     msg += f" FM Con {avg_fm_con/steps:.6f}"
                 self.logger.info(msg)
-                margin_sum = win_sum = 0.
+                ccf_sum = margin_sum = win_sum = 0.
                 steps = 0
                 avg_loss, avg_fm, avg_fm_con = 0., 0., 0.
 
