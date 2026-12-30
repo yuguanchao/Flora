@@ -40,3 +40,23 @@ No validation skeleton or label is used to choose edges or gates. D3 and D4 must
 The terminal prints paired accuracy changes in percentage points and, where present, class 0 and 1 recalls and both directed error rates. See comparison.csv, class_changes.csv and pair_changes.csv for details. In neighbors.csv an edge with gate zero is inactive even if its original ID is shown.
 
 Each training folder contains final.pt with the two encoder state dicts, velocity predictor, raw text, configuration and class IDs. This is a final inference snapshot, not an optimizer checkpoint. Earlier evaluation outputs are stored in per-mode diagnostics.npz. Completed groups are reused, incomplete groups are preserved under a partial suffix and restarted. Old D0-only archives cannot substitute for the shared run.
+
+## Candidate bias controls on shared graph snapshots
+
+Run `python run_bias.py` after `python run_graph.py --seeds 1 2 3`. This reads only the shared D0 caches and their final snapshots. No training, CLIP weights, D5 snapshots, or true 12-class test examples are needed. Use `--splits 43 --seeds 1` for a quick check. Use `--cache-only` for NumPy-only B0–B2 when weights or training features are unavailable.
+
+Let E be the saved D0 error matrix with one column per candidate. All corrections have unit strength. Lower scores win.
+
+| Run | Candidate scores | Statistics source |
+|---|---|---|
+| B0 | E | None |
+| B1 | E minus each column mean | Unlabeled proxy queries, transductive |
+| B2 | B1 divided by each column's population standard deviation, floored at 1e-12 | Unlabeled proxy queries, transductive |
+| B3 | E minus mean fused error on reference examples | Training classes only |
+| B4 | E minus mean paired (fused minus raw) error on reference examples | Training classes only |
+
+B1 and B2 use the full query set separately at each step, including the row being classified. B3 and B4 restore the D0 encoders and velocity predictor, then score the same 32 examples per training class without replacement (1,280 rows). The split fixes the reference indices across training seeds. Fused and raw scores share the skeleton latent and text noise in each reference batch. B4 retains the original fused query scores and removes only the estimated shift. The query labels enter metrics only. B3 and B4 do not use query statistics to calibrate predictions.
+
+Use the **final** table for all five methods, paired with B0 at step 1200. Only the final weights were saved. The **last6** table includes B0–B2 only and averages six separate evaluations. Positive vsB0 means higher accuracy in percentage points. sd is the sample standard deviation of paired changes across training seeds. macro averages class recalls. zeroCls averages the count of classes with zero recall per seed over the given evaluation window.
+
+Outputs under `output/bias48` (or `output/bias48_cache` for cache-only) include comparison.csv, summary.csv by seed, classes.csv with recalls and prediction shares, and full-mode reference NPZs with indices and paired errors. Use a new `--out` to preserve earlier tables when changing the selection or `--per-class`. Use `--features` if the original training NPZ moved and `--device cpu` to override GPU inference. Run `python -m unittest discover -s tests` to check the calibration arithmetic and sampling.

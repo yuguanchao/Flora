@@ -123,7 +123,7 @@ def class_alignment(labels, mu_s, logvar_s, mu_a, logvar_a):
 
 
 class MappingNet(nn.Module):
-    def __init__(self, args):
+    def __init__(self, args, *, raw_text=None):
         super(MappingNet, self).__init__()
         self.args = args
         if not args.ccf and (args.ccf_keep_conflow or args.ccf_sampling != 'random'):
@@ -136,10 +136,14 @@ class MappingNet(nn.Module):
             raise ValueError("ACR requires both original cross-reconstruction terms (r0)")
         self.sigma_min = args.sigma_min
         self.sigma_max = args.sigma_max
-        # load pretrained models
-        self.load_pretrained_models()
-        # extract class text embeddings
-        self.class_embeddings = self.extract_text_embeddings()
+        if raw_text is None:
+            self.load_pretrained_models()
+            self.class_embeddings = self.extract_text_embeddings()
+        elif args.use_features:
+            # Graph snapshots already contain the CLIP tokens for every class.
+            self.class_embeddings = raw_text
+        else:
+            raise ValueError("Cached text inference requires precomputed skeleton features")
         # semantic encoder 
         self.semantic_encoder = Encoder(input_dim=args.text_dim, output_dim=args.latent_dim)  # 768*2 for sadave 
         self.motion_encoder = Encoder(input_dim=args.ske_dim, output_dim=args.latent_dim)  # 256 for sadave
