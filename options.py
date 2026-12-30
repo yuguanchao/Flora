@@ -37,6 +37,9 @@ def get_args_parser():
     parser.add_argument('--ccf', action='store_true', help='Enable candidate competition in phase 2')
     parser.add_argument('--ccf-keep-conflow', action='store_true', help='Keep original contrastive term alongside CCF')
     parser.add_argument('--ccf-sampling', choices=['random', 'semantic'], default='random', help='Sample uniformly or take nearest seen texts')
+    parser.add_argument('--recon', choices=['r0', 'r1', 'r2', 'r3', 'r4', 'r5'], default='r0',
+                        help='Original, no text-to-motion, no motion-to-text, self only, center, moments')
+    parser.add_argument('--recon-samples', type=int, default=4, help='Decoder draws per text token in R5')
     parser.add_argument('--cda', action='store_true', help='Align class moments within each training batch in phase 1')
     parser.add_argument('--ccf-negatives', type=int, default=3, help='Distinct seen negatives per skeleton')
     parser.add_argument('--ccf-temperature', type=float, default=0.1, help='Temperature for negative MSE logits')

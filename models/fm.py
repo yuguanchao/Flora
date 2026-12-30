@@ -233,6 +233,48 @@ class MappingNet(nn.Module):
         return skeleton_embedding, semantics_embedding  # b token 256, b token 768*2
     
     
+    @torch.no_grad()
+    def set_recon_targets(self, dataset, seen_classes):
+        """Compute feature moments after any training-set subsampling."""
+        if not self.args.use_features or dataset.split_type != 'train':
+            raise ValueError("R4/R5 require precomputed training features")
+        if self.args.recon == 'r5' and self.args.recon_samples < 2:
+            raise ValueError("R5 needs at least two decoder samples")
+        x = torch.as_tensor(dataset.data, dtype=torch.float32)
+        labels = torch.as_tensor(dataset.label).flatten()
+        if x.shape != (labels.numel(), self.args.ske_dim):
+            raise ValueError(f"Invalid training feature shape: {x.shape}")
+        means, stds = [], []
+        for cls in seen_classes:  # same order as train_label_dict
+            rows = x[labels == cls]
+            if not len(rows):
+                raise ValueError(f"No training examples for seen class {cls}")
+            std, mean = torch.std_mean(rows, dim=0, unbiased=False)
+            means.append(mean)
+            stds.append(std)
+        self.register_buffer('recon_center', torch.stack(means), persistent=False)
+        self.register_buffer('recon_std', torch.stack(stds), persistent=False)
+        self.recon_rng = None
+
+    def _motion_reconstruction(self, z, mu, logvar, labels, skeleton):
+        if self.args.recon in ('r0', 'r2'):
+            return F.mse_loss(self.motion_decoder(z), skeleton)
+        center = self.recon_center[labels, None].expand_as(skeleton)
+        if self.args.recon == 'r4':
+            return F.mse_loss(self.motion_decoder(z), center)
+
+        # R5: estimate output moments separately for each token. Keep extra
+        # draws off the main RNG stream so later Flow training stays paired.
+        if self.recon_rng is None:
+            self.recon_rng = torch.Generator(device=z.device).manual_seed(self.args.seed + 100003)
+        noise = torch.randn((self.args.recon_samples - 1, *z.shape), device=z.device,
+                            dtype=z.dtype, generator=self.recon_rng)
+        extra = mu + noise * (0.5 * logvar).exp()
+        decoded = self.motion_decoder(torch.cat((z.unsqueeze(0), extra), dim=0))
+        std, mean = torch.std_mean(decoded, dim=0, unbiased=False)
+        target_std = self.recon_std[labels, None].expand_as(std)
+        return F.mse_loss(mean, center) + F.mse_loss(std, target_std)
+
     def forward_phase1(self, skeleton_data, attuned_semantics, seen_classes, label_idx):
         # freeze Flow Matching model
         for p in self.velocity_predictor.parameters():
@@ -260,9 +302,14 @@ class MappingNet(nn.Module):
         # MSE reconstruction loss
         recon_loss_s2s = F.mse_loss(self.motion_decoder(z1_ske), skeleton_embedding, reduction='mean')  # MSE loss for skeleton
         recon_loss_t2t = F.mse_loss(self.semantic_decoder(z0_text), semantics_embedding, reduction='mean')  # MSE loss for text
-        recon_loss_s2t = F.mse_loss(self.semantic_decoder(z1_ske), semantics_embedding, reduction='mean')  # MSE loss for skeleton to text
-        recon_loss_t2s = F.mse_loss(self.motion_decoder(z0_text), skeleton_embedding, reduction='mean')  # MSE loss for text to skeleton
-        loss_recon = (recon_loss_s2s + recon_loss_t2t + recon_loss_s2t + recon_loss_t2s) / 4  # average MSE loss
+        # Keep each surviving term's coefficient at 1/4 in all ablations.
+        recon = recon_loss_s2s + recon_loss_t2t
+        if self.args.recon not in ('r2', 'r3'):
+            recon = recon + F.mse_loss(self.semantic_decoder(z1_ske), semantics_embedding)
+        if self.args.recon not in ('r1', 'r3'):
+            recon = recon + self._motion_reconstruction(
+                z0_text, mu_text, log_var_text, label_idx, skeleton_embedding)
+        loss_recon = recon / 4
         # total loss
         total_loss = loss_recon + self.args.lambda_align * (loss_mu + loss_scale)
         

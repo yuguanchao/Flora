@@ -45,6 +45,9 @@ class Trainer:
     def load_mapping_model(self):
         self.mapping_model = MappingNet(args=self.args)
         self.logger.info(f'Loading mapping network done.')
+        self.logger.info(f"Reconstruction={self.args.recon} samples={self.args.recon_samples}")
+        if self.args.recon in ('r4', 'r5'):
+            self.mapping_model.set_recon_targets(self.data_loader['train'].dataset, self.seen_classes)
         self.mapping_model.cuda()
         self.mapping_model.train()
         self.optimizer_mapping = optim.AdamW(self.mapping_model.parameters(), lr=self.args.lr, weight_decay=self.args.weight_decay)
