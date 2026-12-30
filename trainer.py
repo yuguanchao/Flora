@@ -10,6 +10,10 @@ import utils.utils as utils
 class Trainer:
     def __init__(self, args):
         self.args = args
+        self.graphs = {}
+        self.alternatives = {}
+        if args.graph_eval and (not args.diagnose or args.neighbor_mode != 'fuse' or args.topk != 1):
+            raise ValueError("Graph suite requires --diagnose with top-1 fusion")
         if args.diagnose:
             if not args.val_classes or args.setting != 'ZSL' or not args.use_features:
                 raise ValueError("Diagnostics require proxy ZSL with precomputed features")
@@ -122,6 +126,20 @@ class Trainer:
                 topi_semantics[i] = (self.topk_similarity_values[i, k] * semantic_embeddings[self.topk_similarity_indices[i, k], :, :]).unsqueeze(0)
             self.attuned_semantics += self.args.mixed_weights / self.args.topk * topi_semantics  # seen+unseen token 768*2
         self.attuned_semantics += semantic_embeddings # seen+unseen token 768*2
+        if self.args.graph_eval:
+            from utils.neighbor_graph import build_graphs
+            self.graphs = build_graphs(
+                semantic_embeddings, self.attuned_semantics, self.text_similarity,
+                self.topk_similarity_indices, self.topk_similarity_values,
+                self.seen_classes, self.unseen_classes, self.args.mixed_weights,
+                mutual=self.args.graph_eval == 'mutual')
+            self.primary = 'd5' if self.args.graph_eval == 'mutual' else 'd0'
+            self.attuned_semantics = self.graphs[self.primary].text
+            self.alternatives = {k: g for k, g in self.graphs.items() if k != self.primary}
+            self.extra_errors = {k: [] for k in self.alternatives}
+            for name, graph in self.graphs.items():
+                changed = [self.unseen_classes[i] for i in graph.changed]
+                self.logger.info(f"{name} changed candidates={changed}")
         self.logger.info(f'Attuned Semantics Successfully.')
     
     def train_learning_phase(self):
@@ -225,20 +243,27 @@ class Trainer:
         correct_predictions = 0
         collect = self.args.diagnose and nb_iter >= self.args.total_iter - 5 * self.args.eval_iter
         errors = []
+        extra = {k: [] for k in self.alternatives}
         for batch_idx, (gt_motion, label_idx, _, _, _) in enumerate(self.zsl_loader):
             with torch.no_grad():
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
                 true_label_array = torch.tensor([self.test_zsl_label_dict[l.item()] for l in label_idx]).cuda()
                 # calculate accuracy -- velocity error
-                res_dis = self.mapping_model.predict_zsl(gt_motion, self.unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
                 labels = torch.argmax(true_label_array, dim=1)
+                res_dis = self.mapping_model.predict_zsl(
+                    gt_motion, self.unseen_classes, self.attuned_semantics, labels,
+                    alternatives=self.alternatives if collect else None)
                 if collect:
                     errors.append(res_dis['candidate_mse'].cpu().numpy())
+                    for k in extra:
+                        extra[k].append(res_dis[k].cpu().numpy())
                 predictions = res_dis['predictions_idx']  # (bs,)
                 correct_predictions += (predictions == labels).sum().item()
                 total_samples += gt_motion.size(0)
         if collect:
             self.diagnostic_errors.append(np.concatenate(errors))
+            for k in extra:
+                self.extra_errors[k].append(np.concatenate(extra[k]))
             if nb_iter == self.args.total_iter:
                 self.save_diagnostics()
         accuracy_zsl = 100 * correct_predictions / total_samples
@@ -253,18 +278,36 @@ class Trainer:
         ids = self.unseen_classes
         centers = np.stack([dataset.data[dataset.label == c].mean(axis=0) for c in ids])
         out = Path(self.args.out_dir)
-        tmp = out / "diagnostics.tmp.npz"
-        np.savez_compressed(
-            tmp, errors=np.stack(self.diagnostic_errors), labels=dataset.label, classes=ids,
-            centers=centers, raw=self.mapping_model.class_embeddings[ids].mean(1).cpu().numpy(),
-            attuned=self.attuned_semantics[ids].mean(1).cpu().numpy(),
-            neighbors=self.topk_similarity_indices[ids].cpu().numpy(),
-            similarity=self.topk_similarity_values[ids].cpu().numpy(),
-            weight=self.args.mixed_weights, mode=self.args.neighbor_mode,
-            seed=self.args.seed, split=self.args.split_seed,
-            steps=np.arange(self.args.total_iter - 5*self.args.eval_iter,
-                            self.args.total_iter + 1, self.args.eval_iter))
-        tmp.replace(out / "diagnostics.npz")
+        common = dict(labels=dataset.label, classes=ids, centers=centers,
+                      raw=self.mapping_model.class_embeddings[ids].mean(1).cpu().numpy(),
+                      weight=self.args.mixed_weights, seed=self.args.seed, split=self.args.split_seed,
+                      steps=np.arange(self.args.total_iter - 5*self.args.eval_iter,
+                                      self.args.total_iter + 1, self.args.eval_iter))
+        if self.graphs:
+            # Store only inference modules, excluding the large frozen CLIP model.
+            weights = {k: module.state_dict() for k, module in (
+                ('motion_encoder', self.mapping_model.motion_encoder),
+                ('semantic_encoder', self.mapping_model.semantic_encoder),
+                ('velocity_predictor', self.mapping_model.velocity_predictor))}
+            temp = out / 'final.tmp.pt'
+            torch.save(dict(weights=weights, step=self.args.total_iter, classes=ids,
+                            seen=self.seen_classes, args=vars(self.args),
+                            raw_text=self.mapping_model.class_embeddings.cpu()), temp)
+            temp.replace(out / 'final.pt')
+        for mode, graph in (self.graphs or {self.args.neighbor_mode: None}).items():
+            folder = out / mode if graph else out
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / 'diagnostics.tmp.npz'
+            text = graph.text if graph else self.attuned_semantics
+            edges = graph.neighbors if graph else self.topk_similarity_indices
+            scores = graph.similarity if graph else self.topk_similarity_values
+            gate = graph.gate if graph else torch.ones_like(scores)
+            np.savez_compressed(
+                tmp, **common, mode=mode, errors=np.stack(self.extra_errors[mode]
+                    if mode in self.alternatives else self.diagnostic_errors),
+                attuned=text[ids].mean(1).cpu().numpy(), neighbors=edges[ids].cpu().numpy(),
+                similarity=scores[ids].cpu().numpy(), gate=gate[ids].cpu().numpy())
+            tmp.replace(folder / 'diagnostics.npz')
 
     def test_gzsl(self, nb_iter):
         self.mapping_model.eval()

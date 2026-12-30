@@ -77,6 +77,7 @@ def get_args_parser():
     parser.add_argument('--percentage', type=float, default=0.1, help='percentage of samples for low-shot training')
 
     # test
+    parser.add_argument('--graph-eval', choices=['shared', 'mutual'], help='D0/D3/D4/D6/D7 or independent D5')
     parser.add_argument('--diagnose', action='store_true', help='Save the last six proxy ZSL evaluations')
     parser.add_argument('--neighbor-mode', choices=['fuse', 'off', 'repel'], default='fuse')
     parser.add_argument('--step-ratio', type=float, default=0.5, help='ratio of steps for testing')

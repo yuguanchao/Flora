@@ -76,16 +76,17 @@ class Encoder(nn.Module):
         self.proj_mu = nn.Linear(output_dim, output_dim)
         self.proj_log_var = nn.Linear(output_dim, output_dim)
 
-    def reparameterize(self, mu, log_var):
+    def reparameterize(self, mu, log_var, eps=None):
         std = torch.exp(0.5 * log_var)
-        eps = torch.randn_like(std)
+        if eps is None:
+            eps = torch.randn_like(std)
         return eps * std + mu
 
-    def forward(self, x):
+    def forward(self, x, eps=None):
         x = self.backbone(x)  # n 1 768*2
         mu = self.proj_mu(x)  # n 1 768
         log_var = self.proj_log_var(x)  # n 1 768
-        z0 = self.reparameterize(mu, log_var)
+        z0 = self.reparameterize(mu, log_var, eps)
         return [z0, mu, log_var]
 
 class Decoder(nn.Module):
@@ -444,7 +445,7 @@ class MappingNet(nn.Module):
 
     
     @torch.no_grad()
-    def predict_zsl(self, skeleton_data, unseen_classes, attuned_semantics, label):
+    def predict_zsl(self, skeleton_data, unseen_classes, attuned_semantics, label, alternatives=None):
         # prepare skeleton embedding
         if not self.args.use_features:
             skeleton_embedding = self.shiftgcn(skeleton_data) 
@@ -457,23 +458,33 @@ class MappingNet(nn.Module):
         skeleton_embedding = skeleton_embedding.unsqueeze(1).expand(-1, self.args.max_length+1, -1)  # b token 256
         z1_ske, _, _ = self.motion_encoder(skeleton_embedding)  # b token 768
         # prepare semantics embedding
-        semantics_embedding = attuned_semantics[unseen_classes]  # unseen token 768*2
-        z0_text, _, _ = self.semantic_encoder(semantics_embedding)  # unseen token 768
-        # timestep
-        timestep = torch.ones(B, device=skeleton_embedding.device) * self.args.step_ratio  # [B]
-        mse_error_list = []
-        for i, _ in enumerate(unseen_classes):
-            # flow matching
-            z0_text_category = z0_text[i].unsqueeze(0).expand(B, -1, -1)  # [B, token, 768]
-            z_time = self.psi(timestep, z0_text_category, z1_ske)  # [B, token, 768]  # z_time
-            pred_velocity = self.velocity_predictor(z_time, timestep)  # [B, token, 768]  
-            target_velocity = self.Dt_psi(timestep, z0_text_category, z1_ske)  # [B, token, 768]  
-            mse_error = F.mse_loss(pred_velocity, target_velocity, reduction='none').mean(2).mean(1) # B
-            mse_error_list.append(mse_error.view(B, 1))
-        mse_error_list = torch.cat(mse_error_list, dim=1)  # B, unseen_classes
-        predictions_idx = torch.argmin(mse_error_list, dim=1)
-        return {'predictions_idx': predictions_idx, 'candidate_mse': mse_error_list}
-    
+        semantics_embedding = attuned_semantics[unseen_classes]
+        # Draw one epsilon per candidate, shared across all interventions.
+        eps = None
+        if alternatives:
+            eps = z1_ske.new_empty((len(unseen_classes), *z1_ske.shape[1:])).normal_()
+        z0_text, _, _ = self.semantic_encoder(semantics_embedding, eps=eps)
+        timestep = torch.ones(B, device=skeleton_embedding.device) * self.args.step_ratio
+
+        def score(text):
+            source = text.unsqueeze(0).expand(B, -1, -1)
+            state = self.psi(timestep, source, z1_ske)
+            pred = self.velocity_predictor(state, timestep)
+            target = self.Dt_psi(timestep, source, z1_ske)
+            return F.mse_loss(pred, target, reduction='none').mean(2).mean(1)
+
+        errors = torch.stack([score(row) for row in z0_text], dim=1)
+        result = {'predictions_idx': errors.argmin(dim=1), 'candidate_mse': errors}
+        for name, graph in (alternatives or {}).items():
+            if not graph.changed:
+                result[name] = errors
+                continue
+            text, _, _ = self.semantic_encoder(graph.text[unseen_classes], eps=eps)
+            result[name] = errors.clone()
+            for i in graph.changed:
+                result[name][:, i] = score(text[i])
+        return result
+
     @torch.no_grad()
     def predict_gzsl(self, skeleton_data, seen_classes, unseen_classes, attuned_semantics):
         # prepare skeleton embedding

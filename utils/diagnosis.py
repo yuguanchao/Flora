@@ -63,6 +63,7 @@ def heatmap(path, values, names, title, ylabel, cmap, limits, fmt):
 def analyze(folder, names, plots=True):
     with np.load(folder / "diagnostics.npz", allow_pickle=False) as data:
         d = dict(data)
+    gates = d.get("gate", np.ones_like(d["similarity"]))
     ids = d["classes"].tolist()
     n = len(ids)
     err = d["errors"]  # evaluation x sample (sequential loader order) x candidate
@@ -100,10 +101,10 @@ def analyze(folder, names, plots=True):
         freq = mask.mean()
         bias.append(dict(**base, true_pct=100*freq, predicted_pct=100*share,
                          excess_pp=100*(share-freq), prediction_ratio=share/freq))
-        for neighbor, sim in zip(d["neighbors"][i], d["similarity"][i]):
+        for neighbor, sim, gate in zip(d["neighbors"][i], d["similarity"][i], gates[i]):
             neighbors.append(dict(**base, neighbor_id=neighbor, neighbor=names[neighbor],
                                   role="proxy" if neighbor in local else "train",
-                                  cosine=sim, coefficient=float(d["weight"])*sim/len(d["neighbors"][i])))
+                                  cosine=sim, gate=gate, coefficient=float(d["weight"])*gate*sim/len(d["neighbors"][i])))
         for j, target in enumerate(ids):
             if i == j:
                 continue
