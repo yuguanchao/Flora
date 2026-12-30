@@ -60,3 +60,18 @@ B1 and B2 use the full query set separately at each step, including the row bein
 Use the **final** table for all five methods, paired with B0 at step 1200. Only the final weights were saved. The **last6** table includes B0–B2 only and averages six separate evaluations. Positive vsB0 means higher accuracy in percentage points. sd is the sample standard deviation of paired changes across training seeds. macro averages class recalls. zeroCls averages the count of classes with zero recall per seed over the given evaluation window.
 
 Outputs under `output/bias48` (or `output/bias48_cache` for cache-only) include comparison.csv, summary.csv by seed, classes.csv with recalls and prediction shares, and full-mode reference NPZs with indices and paired errors. Use a new `--out` to preserve earlier tables when changing the selection or `--per-class`. Use `--features` if the original training NPZ moved and `--device cpu` to override GPU inference. Run `python -m unittest discover -s tests` to check the calibration arithmetic and sampling.
+
+## SRFC and CAAC
+
+Run `python run_caac.py` for the development splits 42–44. It reads the final shared D0 errors and the B3 reference banks under output/bias48. The training feature NPZ supplies train_label to recover reference actions by index. Use --features for a moved NPZ. Missing or outdated banks are rebuilt from final.pt. Reports go to output/caac48/development.
+
+Run `python run_caac.py --holdout` for splits 45–47, with no change to the method or its strength. Each missing split/seed requires a shared graph training run (up to nine runs for seeds 1, 2, 3). Original SynSE training requirements apply. No D5 training is launched. Rerunning reuses completed groups and restarts interrupted training groups. Reports go to output/caac48/holdout. These are additional proxy splits sampled from the same 48 classes. Their action sets may overlap earlier splits. Keep results separate from the official 48/12 benchmark.
+
+The fixed protocol evaluates final-step predictions using 32 training references per seen action. Use the same feature file and class order as the graph run. No proxy query enters the offsets. For each seen action k, average reference errors for each candidate c, then subtract the row mean to obtain b[k,c]. Average over k to get b[c].
+
+- Flora uses the cached D0 argmin.
+- SRFC subtracts 0.25 times b[c]. Balanced banks reproduce the previous B3 sweep at strength 0.25.
+- CAAC uses SRFC multiplied by r[c] = abs(b[c]) / (mean_k abs(b[k,c]) + 1e-12). This measures weighted sign agreement across actions. Same-sign values can vary in magnitude and still get r near one.
+- Matched rescales the entire SRFC vector to the L2 norm of the centered CAAC correction. Centering removes a common offset without changing predictions. This control tests whether per-candidate weights help beyond reducing the overall correction.
+
+comparison.csv reports means and paired differences in percentage points. sd is the sample standard deviation of changes versus Flora across seeds within each split. The all row is descriptive. summary.csv contains each seed and classes.csv records class recalls, prediction shares, biases, agreement and offsets. Compare CAAC to both SRFC and Matched. For different banks or per-class counts use distinct --refs and --out directories.

@@ -96,9 +96,12 @@ def seen_reference(folder, data, opts, out):
             result = model.predict_zsl(batch.to(device), ids, fused, None, {"raw": alternative})
             batches.append([result[key].cpu().numpy() for key in ("candidate_mse", "raw")])
     ref = np.concatenate(batches, axis=1)
-    np.savez_compressed(out / f"split{split}_seed{seed}_reference.npz",
+    target = out / f"split{split}_seed{seed}_reference.npz"
+    tmp = target.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp,
                         indices=idx, classes=ids, seen=seen, fused=ref[0], raw=ref[1],
                         step=saved["step"], seed=seed, split=split, features=str(path))
+    tmp.replace(target)
     return ref
 
 
