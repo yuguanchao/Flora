@@ -471,10 +471,8 @@ class MappingNet(nn.Module):
             mse_error = F.mse_loss(pred_velocity, target_velocity, reduction='none').mean(2).mean(1) # B
             mse_error_list.append(mse_error.view(B, 1))
         mse_error_list = torch.cat(mse_error_list, dim=1)  # B, unseen_classes
-        predictions_idx = torch.argmin(mse_error_list, dim=1)  # B, 
-        return {
-            'predictions_idx': predictions_idx,  # B, 
-        }
+        predictions_idx = torch.argmin(mse_error_list, dim=1)
+        return {'predictions_idx': predictions_idx, 'candidate_mse': mse_error_list}
     
     @torch.no_grad()
     def predict_gzsl(self, skeleton_data, seen_classes, unseen_classes, attuned_semantics):

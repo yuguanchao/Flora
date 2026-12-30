@@ -1,4 +1,5 @@
 import copy
+from pathlib import Path
 import torch
 import torch.optim as optim
 from torch.nn import functional as F
@@ -9,6 +10,12 @@ import utils.utils as utils
 class Trainer:
     def __init__(self, args):
         self.args = args
+        if args.diagnose:
+            if not args.val_classes or args.setting != 'ZSL' or not args.use_features:
+                raise ValueError("Diagnostics require proxy ZSL with precomputed features")
+            if args.total_iter % args.eval_iter or args.total_iter - 5 * args.eval_iter <= args.align_iter:
+                raise ValueError("Diagnostics require six phase-2 evaluations ending at total_iter")
+            self.diagnostic_errors = []
         ##### ---- Logger ---- #####
         self.logger = utils.get_logger(self.args.out_dir)
         self.logger.info(f'Training Flora on {args.task_name} dataset.')
@@ -96,7 +103,9 @@ class Trainer:
             self.args.mixed_weights = self.args.mixed_weights[1]
         else:
             raise NotImplementedError(f'Setting {self.args.setting} not implemented.')
-        # load semantcis prototypes
+        self.args.mixed_weights *= {'fuse': 1, 'off': 0, 'repel': -1}[self.args.neighbor_mode]
+        self.logger.info(f"Neighbor mode={self.args.neighbor_mode} weight={self.args.mixed_weights}")
+        # load semantics prototypes
         semantic_embeddings = self.mapping_model.class_embeddings  # (60, token, 768*2) 
         # load seen & unseen semantics similarity
         semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
@@ -214,6 +223,8 @@ class Trainer:
         self.mapping_model.eval()
         total_samples = 0
         correct_predictions = 0
+        collect = self.args.diagnose and nb_iter >= self.args.total_iter - 5 * self.args.eval_iter
+        errors = []
         for batch_idx, (gt_motion, label_idx, _, _, _) in enumerate(self.zsl_loader):
             with torch.no_grad():
                 gt_motion = gt_motion.cuda().float() # (bs, 2, 16, 512)
@@ -221,15 +232,40 @@ class Trainer:
                 # calculate accuracy -- velocity error
                 res_dis = self.mapping_model.predict_zsl(gt_motion, self.unseen_classes, self.attuned_semantics, torch.argmax(true_label_array, dim=1))
                 labels = torch.argmax(true_label_array, dim=1)
+                if collect:
+                    errors.append(res_dis['candidate_mse'].cpu().numpy())
                 predictions = res_dis['predictions_idx']  # (bs,)
                 correct_predictions += (predictions == labels).sum().item()
                 total_samples += gt_motion.size(0)
+        if collect:
+            self.diagnostic_errors.append(np.concatenate(errors))
+            if nb_iter == self.args.total_iter:
+                self.save_diagnostics()
         accuracy_zsl = 100 * correct_predictions / total_samples
         # update best accuracy
         self.best_accuracy[0] = max(self.best_accuracy[0], accuracy_zsl)
         self.logger.info(f"Iter {nb_iter}: ZSL Accuracy: {accuracy_zsl:.2f}% ")
         self.mapping_model.train()
     
+    def save_diagnostics(self):
+        # The proxy loader is sequential; only read validation labels/features after inference.
+        dataset = self.zsl_loader.dataset
+        ids = self.unseen_classes
+        centers = np.stack([dataset.data[dataset.label == c].mean(axis=0) for c in ids])
+        out = Path(self.args.out_dir)
+        tmp = out / "diagnostics.tmp.npz"
+        np.savez_compressed(
+            tmp, errors=np.stack(self.diagnostic_errors), labels=dataset.label, classes=ids,
+            centers=centers, raw=self.mapping_model.class_embeddings[ids].mean(1).cpu().numpy(),
+            attuned=self.attuned_semantics[ids].mean(1).cpu().numpy(),
+            neighbors=self.topk_similarity_indices[ids].cpu().numpy(),
+            similarity=self.topk_similarity_values[ids].cpu().numpy(),
+            weight=self.args.mixed_weights, mode=self.args.neighbor_mode,
+            seed=self.args.seed, split=self.args.split_seed,
+            steps=np.arange(self.args.total_iter - 5*self.args.eval_iter,
+                            self.args.total_iter + 1, self.args.eval_iter))
+        tmp.replace(out / "diagnostics.npz")
+
     def test_gzsl(self, nb_iter):
         self.mapping_model.eval()
         total_samples = 0
