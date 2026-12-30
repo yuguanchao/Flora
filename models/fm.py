@@ -127,6 +127,12 @@ class MappingNet(nn.Module):
         self.args = args
         if not args.ccf and (args.ccf_keep_conflow or args.ccf_sampling != 'random'):
             raise ValueError("--ccf-keep-conflow and semantic sampling require --ccf")
+        if not 0 <= args.s2t_weight <= 2 or not 0 <= args.acr_gamma < float('inf'):
+            raise ValueError("Expected alpha in [0,2] and finite nonnegative gamma")
+        if args.acr != 'fixed' and args.s2t_weight != 1:
+            raise ValueError("Use --s2t-weight only with fixed weights")
+        if args.recon != 'r0' and (args.acr != 'fixed' or args.s2t_weight != 1):
+            raise ValueError("ACR requires both original cross-reconstruction terms (r0)")
         self.sigma_min = args.sigma_min
         self.sigma_max = args.sigma_max
         # load pretrained models
@@ -237,7 +243,7 @@ class MappingNet(nn.Module):
     def set_recon_targets(self, dataset, seen_classes):
         """Compute feature moments after any training-set subsampling."""
         if not self.args.use_features or dataset.split_type != 'train':
-            raise ValueError("R4/R5 require precomputed training features")
+            raise ValueError("Class statistics require precomputed training features")
         if self.args.recon == 'r5' and self.args.recon_samples < 2:
             raise ValueError("R5 needs at least two decoder samples")
         x = torch.as_tensor(dataset.data, dtype=torch.float32)
@@ -255,6 +261,19 @@ class MappingNet(nn.Module):
         self.register_buffer('recon_center', torch.stack(means), persistent=False)
         self.register_buffer('recon_std', torch.stack(stds), persistent=False)
         self.recon_rng = None
+        if self.args.acr != 'fixed':
+            # Trace of the population covariance, in local seen-class order.
+            dispersion = self.recon_std.square().sum(1)
+            if not torch.isfinite(dispersion).all():
+                raise ValueError("Non-finite training feature dispersion")
+            z = (dispersion - dispersion.mean()) / dispersion.std(unbiased=False).clamp_min(1e-8)
+            alpha = 2 * torch.sigmoid(self.args.acr_gamma * z)
+            if self.args.acr == 'reverse':
+                alpha = 2 - alpha
+            elif self.args.acr == 'shuffle':
+                rng = torch.Generator().manual_seed(self.args.split_seed)
+                alpha = alpha[torch.randperm(len(alpha), generator=rng)]
+            self.register_buffer('acr_alpha', alpha, persistent=False)
 
     def _motion_reconstruction(self, z, mu, logvar, labels, skeleton):
         if self.args.recon in ('r0', 'r2'):
@@ -304,11 +323,18 @@ class MappingNet(nn.Module):
         recon_loss_t2t = F.mse_loss(self.semantic_decoder(z0_text), semantics_embedding, reduction='mean')  # MSE loss for text
         # Keep each surviving term's coefficient at 1/4 in all ablations.
         recon = recon_loss_s2s + recon_loss_t2t
-        if self.args.recon not in ('r2', 'r3'):
-            recon = recon + F.mse_loss(self.semantic_decoder(z1_ske), semantics_embedding)
-        if self.args.recon not in ('r1', 'r3'):
-            recon = recon + self._motion_reconstruction(
-                z0_text, mu_text, log_var_text, label_idx, skeleton_embedding)
+        if self.args.acr != 'fixed':
+            alpha = self.acr_alpha[label_idx]
+            s2t = (self.semantic_decoder(z1_ske) - semantics_embedding).square().mean((1, 2))
+            t2s = (self.motion_decoder(z0_text) - skeleton_embedding).square().mean((1, 2))
+            recon = recon + (alpha * s2t + (2 - alpha) * t2s).mean()
+        else:
+            alpha = self.args.s2t_weight
+            if self.args.recon not in ('r2', 'r3'):
+                recon = recon + alpha * F.mse_loss(self.semantic_decoder(z1_ske), semantics_embedding)
+            if self.args.recon not in ('r1', 'r3'):
+                recon = recon + (2 - alpha) * self._motion_reconstruction(
+                    z0_text, mu_text, log_var_text, label_idx, skeleton_embedding)
         loss_recon = recon / 4
         # total loss
         total_loss = loss_recon + self.args.lambda_align * (loss_mu + loss_scale)

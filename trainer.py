@@ -1,3 +1,4 @@
+import copy
 import torch
 import torch.optim as optim
 from torch.nn import functional as F
@@ -34,6 +35,9 @@ class Trainer:
         self.data_loader = dict()
         self.data_loader['train'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.train_batch_size, split_type='train', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
         self.logger.info(f'Loading Training dataloader done.')
+        if self.args.val_classes:
+            self.setup_proxy_validation()
+            return
         self.data_loader['test_zsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_zsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
         self.logger.info(f'Loading ZSL Testing dataloader done.')
         self.data_loader['test_gzsl'] = utils.load_data(Feeder, self.args, self.unseen_classes, utils.init_seed, self.args.test_batch_size, split_type='test_gzsl', use_features=self.args.use_features, low_shot=self.args.low_shot, percentage=self.args.percentage)
@@ -42,12 +46,44 @@ class Trainer:
         self.zsl_loader  = self.data_loader['test_zsl']
         self.gzsl_loader = self.data_loader['test_gzsl']
     
+    def setup_proxy_validation(self):
+        # Split before the first loader iteration, including its negative sampling.
+        n = self.args.val_classes
+        if (not self.args.use_features or self.args.setting != 'ZSL'
+                or not 2 <= n <= len(self.seen_classes) - 2):
+            raise ValueError("Proxy validation needs precomputed ZSL and at least two classes per side")
+        rng = np.random.default_rng(self.args.split_seed)
+        self.excluded_classes = self.unseen_classes
+        self.unseen_classes = sorted(rng.choice(self.seen_classes, n, replace=False).tolist())
+        self.seen_classes = [c for c in self.seen_classes if c not in self.unseen_classes]
+        train = self.data_loader['train'].dataset
+        val = copy.copy(train)
+        labels = np.asarray(train.label).reshape(-1)
+        for dataset, classes in ((val, self.unseen_classes), (train, self.seen_classes)):
+            mask = np.isin(labels, classes)
+            dataset.data = dataset.data[mask]
+            dataset.label = labels[mask]
+            dataset.sample_name = np.asarray(dataset.sample_name)[mask].tolist()
+            if set(dataset.label) != set(classes):
+                raise ValueError("Missing classes in proxy split")
+        val.split_type = 'validation'
+        self.train_label_dict = dict(zip(self.seen_classes, np.eye(len(self.seen_classes), dtype=int).tolist()))
+        self.test_zsl_label_dict = dict(zip(self.unseen_classes, np.eye(n, dtype=int).tolist()))
+        self.train_loader_iter = utils.cycle(self.data_loader['train'])
+        self.zsl_loader = torch.utils.data.DataLoader(val, batch_size=self.args.test_batch_size,
+                                                     num_workers=self.args.num_worker, worker_init_fn=utils.init_seed)
+        self.logger.info(f"Proxy validation classes={self.unseen_classes} split_seed={self.args.split_seed}")
+
     def load_mapping_model(self):
         self.mapping_model = MappingNet(args=self.args)
         self.logger.info(f'Loading mapping network done.')
         self.logger.info(f"Reconstruction={self.args.recon} samples={self.args.recon_samples}")
-        if self.args.recon in ('r4', 'r5'):
+        self.logger.info(f"ACR={self.args.acr} fixed_alpha={self.args.s2t_weight} gamma={self.args.acr_gamma}")
+        if self.args.recon in ('r4', 'r5') or self.args.acr != 'fixed':
             self.mapping_model.set_recon_targets(self.data_loader['train'].dataset, self.seen_classes)
+        if self.args.acr != 'fixed':
+            weights = dict(zip(self.seen_classes, self.mapping_model.acr_alpha.tolist()))
+            self.logger.info(f"Skeleton-to-text alpha per training class={weights}")
         self.mapping_model.cuda()
         self.mapping_model.train()
         self.optimizer_mapping = optim.AdamW(self.mapping_model.parameters(), lr=self.args.lr, weight_decay=self.args.weight_decay)
@@ -65,6 +101,8 @@ class Trainer:
         # load seen & unseen semantics similarity
         semantic_embeddings_mean = semantic_embeddings.mean(1)  # (60, 768*2)
         self.text_similarity = F.cosine_similarity(semantic_embeddings_mean.unsqueeze(1), semantic_embeddings_mean.unsqueeze(0), dim=-1)  # (60, 60)
+        if self.args.val_classes:
+            self.text_similarity[:, self.excluded_classes] = -torch.inf
         self.topk_similarity_indices = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).indices[:, 1:]  # (60, topk) except itself
         self.topk_similarity_values = torch.topk(self.text_similarity, k=self.args.topk+1, dim=-1).values[:, 1:]  # (60, topk)  except itself
         # computing neighbor semantics

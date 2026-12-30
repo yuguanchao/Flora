@@ -37,6 +37,11 @@ def get_args_parser():
     parser.add_argument('--ccf', action='store_true', help='Enable candidate competition in phase 2')
     parser.add_argument('--ccf-keep-conflow', action='store_true', help='Keep original contrastive term alongside CCF')
     parser.add_argument('--ccf-sampling', choices=['random', 'semantic'], default='random', help='Sample uniformly or take nearest seen texts')
+    parser.add_argument('--acr', choices=['fixed', 'adaptive', 'reverse', 'shuffle'], default='fixed')
+    parser.add_argument('--s2t-weight', type=float, default=1., help='Fixed alpha; beta = 2 - alpha')
+    parser.add_argument('--acr-gamma', type=float, default=1., help='Slope for standardized class dispersion')
+    parser.add_argument('--val-classes', type=int, default=0, help='Hold out training classes for proxy ZSL')
+    parser.add_argument('--split-seed', type=int, default=42)
     parser.add_argument('--recon', choices=['r0', 'r1', 'r2', 'r3', 'r4', 'r5'], default='r0',
                         help='Original, no text-to-motion, no motion-to-text, self only, center, moments')
     parser.add_argument('--recon-samples', type=int, default=4, help='Decoder draws per text token in R5')
