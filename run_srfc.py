@@ -16,6 +16,7 @@ CONFIGS = {"48_12": "ntu60_xsub_unseen12", "55_5": "ntu60_xsub_unseen5",
 STRENGTH = 0.25
 PER_CLASS = 32
 BANK_SEED = 42
+PAIR = (0.5, 0.1)
 
 
 def setup(protocol, seed, folder):
@@ -30,10 +31,16 @@ def setup(protocol, seed, folder):
     return args
 
 
-def train_once(args, target):
+def train_once(args, target, *, time_pair=False):
     import torch
     import utils.utils as utils
     from trainer import Trainer
+
+    if time_pair and args.step_ratio != PAIR[0]:
+        raise ValueError("Time-pair mode expects Flora's original t=0.5")
+    times = PAIR if time_pair else ()
+    key = "path_mse" if time_pair else "candidate_mse"
+    batch_axis = 1 if time_pair else 0
 
     class PairedTrainer(Trainer):
         @torch.no_grad()
@@ -44,12 +51,13 @@ def train_once(args, target):
             errors, labels = [], []
             for batch, y, *_ in self.zsl_loader:
                 result = self.mapping_model.predict_zsl(
-                    batch.cuda().float(), self.unseen_classes, self.attuned_semantics, None)
+                    batch.cuda().float(), self.unseen_classes, self.attuned_semantics, None,
+                    path_times=times if final else ())
                 if final:
-                    errors.append(result["candidate_mse"].cpu().numpy())
+                    errors.append(result[key].cpu().numpy())
                     labels.append(y.cpu().numpy().reshape(-1))
             if final:
-                self.query = np.concatenate(errors)
+                self.query = np.concatenate(errors, axis=batch_axis)
                 self.labels = np.concatenate(labels)
             self.mapping_model.train()
 
@@ -70,12 +78,24 @@ def train_once(args, target):
     refs = []
     with torch.no_grad():
         for batch in torch.as_tensor(ds.data[idx], dtype=torch.float32).split(args.test_batch_size):
-            result = t.mapping_model.predict_zsl(batch.cuda(), t.unseen_classes, t.attuned_semantics, None)
-            refs.append(result["candidate_mse"].cpu().numpy())
+            result = t.mapping_model.predict_zsl(batch.cuda(), t.unseen_classes, t.attuned_semantics,
+                                                 None, path_times=times)
+            refs.append(result[key].cpu().numpy())
+    if time_pair:
+        model = t.mapping_model
+        weights = {k: getattr(model, k).state_dict() for k in
+                   ("motion_encoder", "semantic_encoder", "velocity_predictor")}
+        snapshot = target.parent / "final.pt"
+        pending = snapshot.with_suffix(".tmp.pt")
+        torch.save(dict(weights=weights, args=vars(args), step=args.total_iter,
+                        classes=t.unseen_classes, seen=t.seen_classes, times=PAIR,
+                        raw_text=model.class_embeddings.cpu(), fused=t.attuned_semantics.cpu()), pending)
+        pending.replace(snapshot)
     tmp = target.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, task=args.task_name, step=args.total_iter, seed=args.seed,
                         classes=t.unseen_classes, seen=t.seen_classes, errors=t.query, labels=t.labels,
-                        reference=np.concatenate(refs), ref_labels=y[idx], indices=idx, bank_seed=BANK_SEED)
+                        reference=np.concatenate(refs, axis=batch_axis), ref_labels=y[idx],
+                        indices=idx, bank_seed=BANK_SEED, times=times)
     tmp.replace(target)
 
 
@@ -114,22 +134,49 @@ def measure(data, args):
     return row, details
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--protocol", choices=CONFIGS, default="48_12")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--out", type=Path, default=Path("output/srfc_synse"))
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    opts = parser.parse_args()
-    if len(set(opts.seeds)) != len(opts.seeds):
-        parser.error("Duplicate seeds")
-    out = ROOT / opts.out / opts.protocol
+def measure_pair(data, args):
+    """Recompute SRFC from the matching time's references for each arm."""
+    if ("times" not in data or not np.array_equal(data["times"], PAIR)
+            or data["errors"].ndim != 3 or data["reference"].ndim != 3
+            or len(data["errors"]) != 2 or len(data["reference"]) != 2):
+        raise ValueError("Expected a paired 0.5/0.1 score cache")
+    results, details = [], []
+    for i, time in enumerate(PAIR):
+        arm = dict(data)
+        arm.update(errors=data["errors"][i], reference=data["reference"][i])
+        row, classes = measure(arm, args)
+        results.append(row)
+        details.extend(dict(item, time=time) for item in classes)
+    mid, early = results
+    row = dict(mid, early=early["Flora"], early_SRFC=early["SRFC"],
+               early_macro=early["Flora_macro"], early_SRFC_macro=early["SRFC_macro"],
+               vs_Flora=early["SRFC"]-mid["Flora"], Sgain=early["delta_pp"],
+               Tgain=early["SRFC"]-mid["SRFC"],
+               interaction=early["delta_pp"]-mid["delta_pp"],
+               macro_vs_Flora=early["SRFC_macro"]-mid["Flora_macro"])
+    return row, details
+
+
+def print_pairs(results):
+    keys = ("Flora", "SRFC", "early", "early_SRFC", "vs_Flora", "Sgain", "Tgain", "interaction")
+    print(f"\nSynSE | step 1200 | lambda={STRENGTH} | {PER_CLASS} per seen class")
+    print("protocol seed      .5    .5+S      .1    .1+S vsFlora   Sgain   Tgain   inter")
+    for protocol, rows in results.items():
+        for r in rows:
+            print(f"{protocol:8} {r['seed']:4}", *(f"{r[k]:7.3f}" for k in keys))
+        print(f"{protocol:8} mean", *(f"{np.mean([r[k] for r in rows]):7.3f}" for k in keys))
+        print("  paired wins (.1+S):", " | ".join(
+            f"vs {name} {sum(r[k] > 0 for r in rows)}/{len(rows)}"
+            for name, k in ((".5", "vs_Flora"), (".1", "Sgain"), (".5+S", "Tgain"))))
+
+
+def run_protocol(opts, protocol):
+    out = ROOT / opts.out / protocol
     rows, details = [], []
     for seed in opts.seeds:
         folder = out / f"seed{seed}"
-        args = setup(opts.protocol, seed, folder)
-        target = folder / "scores.npz"
+        args = setup(protocol, seed, folder)
+        target = folder / ("time_pair.npz" if opts.time_pair else "scores.npz")
         if opts.dry_run:
             print(args.task_name, seed, args.data_path, "cached" if target.is_file() else "train")
             continue
@@ -137,20 +184,25 @@ def main():
             if not (ROOT / args.data_path).is_file():
                 raise FileNotFoundError(f"Missing SynSE feature file: {ROOT / args.data_path}")
             if opts.worker:
-                train_once(args, target)
+                train_once(args, target, time_pair=opts.time_pair)
                 return
-            subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker",
-                            "--protocol", opts.protocol, "--seeds", str(seed), "--out", str(opts.out)],
-                           cwd=ROOT, check=True)
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--worker",
+                   "--protocol", protocol, "--seeds", str(seed), "--out", str(opts.out)]
+            if opts.time_pair:
+                cmd.append("--time-pair")
+            subprocess.run(cmd, cwd=ROOT, check=True)
         with np.load(target, allow_pickle=False) as data:
-            row, classes = measure(data, args)
+            if opts.time_pair:
+                row, classes = measure_pair(dict(data), args)
+            else:
+                row, classes = measure(data, args)
         rows.append(row)
         details.extend(classes)
         write_rows(out / "summary.csv", rows)
         write_rows(out / "classes.csv", details)
-    if opts.dry_run:
-        return
-    print(f"\nSynSE {opts.protocol} | step 1200 | lambda={STRENGTH} | {PER_CLASS} per seen class")
+    if opts.time_pair or opts.dry_run:
+        return rows
+    print(f"\nSynSE {protocol} | step 1200 | lambda={STRENGTH} | {PER_CLASS} per seen class")
     print("seed   Flora    SRFC    delta   macro_F macro_S macro_delta")
     keys = ("Flora", "SRFC", "delta_pp", "Flora_macro", "SRFC_macro", "macro_delta_pp")
     for r in rows:
@@ -159,6 +211,28 @@ def main():
     if len(rows) > 1:
         print(f"Paired delta SD: {np.std([r['delta_pp'] for r in rows], ddof=1):.3f} pp")
     print(out)
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protocol", choices=[*CONFIGS, "all"], default="48_12")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--time-pair", action="store_true",
+                        help="Evaluate 0.5 and 0.1 with shared latent draws, each with and without SRFC")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    opts = parser.parse_args()
+    if len(set(opts.seeds)) != len(opts.seeds):
+        parser.error("Duplicate seeds")
+    if opts.out is None:
+        opts.out = Path("output/time_pair_synse" if opts.time_pair else "output/srfc_synse")
+    protocols = list(CONFIGS) if opts.protocol == "all" else [opts.protocol]
+    results = {p: run_protocol(opts, p) for p in protocols}
+    if opts.time_pair and not opts.dry_run and not opts.worker:
+        print_pairs(results)
+        print(ROOT / opts.out)
 
 
 if __name__ == "__main__":
