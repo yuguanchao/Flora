@@ -90,3 +90,23 @@ python run_srfc.py --protocol 96_24
 The default seeds are 1, 2 and 3. Use --dry-run to list the expected feature path and cache status. Each missing seed trains a single Flora model using the corresponding cross-subject config. This retains the standard evaluation schedule and random draws. Accuracy is reported only at iteration 1200. Both methods use the exact same candidate errors. SRFC subtracts 0.25 times the centered reference mean, estimated from 32 examples per seen class sampled without replacement with bank seed 42. All three model seeds use the same reference indices. Test labels are used for metrics only.
 
 Each output/srfc_synse/<protocol>/seedN/scores.npz stores the final candidate and reference errors, reference indices, labels and split metadata. A repeat run reuses completed scores. An interrupted seed starts training again. Use a fresh --out when changing features, settings or code. Each invocation writes summary.csv and classes.csv for the requested seeds. The terminal shows accuracy, macro recall, and paired differences in percentage points. Compare against the paired final-step Flora score, not a maximum over test iterations.
+
+## Semantic-guided reference selection (S0–S6)
+
+Run `python run_sgrs.py` for development splits 42–44, seeds 1–3. Use `python run_sgrs.py --holdout` for the previously evaluated proxy splits 45–47 after fixing the configuration. The two sets may overlap in action classes. Neither run accesses the official test scores. No new training or GPU inference is launched.
+
+The input files are the shared final.pt and d0/diagnostics.npz under output/graph48, plus the corresponding reference NPZ in output/bias48 or output/caac48/<phase>. Use --refs to override the search path. The original training NPZ supplies train_label for mapping the saved sample indices to seen actions. Use --features if it moved. The script verifies reference sampling order and the candidate text and class IDs against the saved split.
+
+For each of the 40 seen actions k, average its 32 cached fused flow errors against candidate c to get E[k,c]. Rank the seen actions by cosine similarity between token means of their raw CLIP text and the candidate text. After weighting E separately for each candidate, center the resulting vector across the eight candidates and subtract 0.25 times this vector from each query's cached D0 scores. Score only the final step.
+
+| Method | Weights over seen actions for each candidate |
+|---|---|
+| S0 | No correction (Flora) |
+| S1 | Uniform (original SRFC) |
+| S2 / S3 | Softmax of positive / negated cosine divided by temperature 0.1 |
+| S4 / S5 | Uniform over five nearest / farthest actions |
+| S6 | Uniform over five random actions without replacement, independently per candidate |
+
+S6 uses 100 trials per split/seed and shares the sampled subsets across model seeds within a split. Each trial is classified separately, then the metrics are averaged. The random control matches the number of references for S4 and S5. S2 and S3 use all actions. Ties in cosine ranking use ascending seen IDs.
+
+The output directory is output/sgrs48/development or output/sgrs48/holdout. comparison.csv contains paired changes in percentage points and wins against S1. The terminal columns vs1_42 etc. show changes against S1 per split. summary.csv gives seed-level results, including the standard deviation across random trials for S6. classes.csv lists recalls, prediction frequencies and average offsets. weights.csv gives the cosine, mean error and selection weights for each seen-candidate pair, averaged over trials for S6. Use a fresh --out to keep results from different --k, --temperature, --draws or --seeds settings.
