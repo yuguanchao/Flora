@@ -75,3 +75,18 @@ The fixed protocol evaluates final-step predictions using 32 training references
 - Matched rescales the entire SRFC vector to the L2 norm of the centered CAAC correction. Centering removes a common offset without changing predictions. This control tests whether per-candidate weights help beyond reducing the overall correction.
 
 comparison.csv reports means and paired differences in percentage points. sd is the sample standard deviation of changes versus Flora across seeds within each split. The all row is descriptive. summary.csv contains each seed and classes.csv records class recalls, prediction shares, biases, agreement and offsets. Compare CAAC to both SRFC and Matched. For different banks or per-class counts use distinct --refs and --out directories.
+
+## Official SynSE paired test
+
+Run each protocol from the repository root with the matching feature NPZ and CLIP checkpoint in place.
+
+```bash
+python run_srfc.py --protocol 48_12
+python run_srfc.py --protocol 55_5
+python run_srfc.py --protocol 110_10
+python run_srfc.py --protocol 96_24
+```
+
+The default seeds are 1, 2 and 3. Use --dry-run to list the expected feature path and cache status. Each missing seed trains a single Flora model using the corresponding cross-subject config. This retains the standard evaluation schedule and random draws. Accuracy is reported only at iteration 1200. Both methods use the exact same candidate errors. SRFC subtracts 0.25 times the centered reference mean, estimated from 32 examples per seen class sampled without replacement with bank seed 42. All three model seeds use the same reference indices. Test labels are used for metrics only.
+
+Each output/srfc_synse/<protocol>/seedN/scores.npz stores the final candidate and reference errors, reference indices, labels and split metadata. A repeat run reuses completed scores. An interrupted seed starts training again. Use a fresh --out when changing features, settings or code. Each invocation writes summary.csv and classes.csv for the requested seeds. The terminal shows accuracy, macro recall, and paired differences in percentage points. Compare against the paired final-step Flora score, not a maximum over test iterations.
