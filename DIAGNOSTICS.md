@@ -110,3 +110,22 @@ For each of the 40 seen actions k, average its 32 cached fused flow errors again
 S6 uses 100 trials per split/seed and shares the sampled subsets across model seeds within a split. Each trial is classified separately, then the metrics are averaged. The random control matches the number of references for S4 and S5. S2 and S3 use all actions. Ties in cosine ranking use ascending seen IDs.
 
 The output directory is output/sgrs48/development or output/sgrs48/holdout. comparison.csv contains paired changes in percentage points and wins against S1. The terminal columns vs1_42 etc. show changes against S1 per split. summary.csv gives seed-level results, including the standard deviation across random trials for S6. classes.csv lists recalls, prediction frequencies and average offsets. weights.csv gives the cosine, mean error and selection weights for each seen-candidate pair, averaged over trials for S6. Use a fresh --out to keep results from different --k, --temperature, --draws or --seeds settings.
+
+## Timestep diagnostics on saved 40/8 proxy models
+
+Run `python run_timesteps.py` on development splits 42–44. Use `--seeds 1` for a smaller check or `--holdout` for previously used proxy splits 45–47. The command reads the shared final.pt and D0 diagnostics from output/graph48, and train_data and train_label from the original features. Use --features if the feature NPZ moved. It never trains or scores the official 12 test classes.
+
+The five times 0.1, 0.3, 0.5, 0.7 and 0.9 sample the prescribed text-to-skeleton interpolation without solving an ODE. Each batch uses one skeleton draw and one set of candidate draws shared across all times. The original training snapshot has no saved evaluation RNG state. The paired T0 baseline uses fresh queries seeded with 100000 plus the training seed. Reference inference uses the training seed. Original D0 accuracy is logged only for context. The runner verifies that the midpoint matches a separate single-time call under the same RNG stream.
+
+| Row | Decision rule |
+|---|---|
+| T0 and T0+S | Single time 0.5, without and with fixed SRFC |
+| T1 | Single-time controls at each other time |
+| T2 | Lowest mean candidate MSE across five times |
+| T3 | Most first-place votes, breaking ties by lowest mean MSE among tied leaders |
+| T4 | T2 with SRFC estimated on five-time mean reference MSE |
+| MC5 and MC5+S | Five independent latent draws at time 0.5, averaged before argmin, without and with SRFC. The first draw reproduces T0 |
+
+The +S and T4 corrections use strength 0.25 and 32 examples per seen class. Query labels enter only dataset checks, split selection and metrics. The comparisons T2 versus MC5 and T4 versus MC5+S match velocity-network evaluation counts. MC5 performs more encoder calls. Timings cover warmed forward passes on resident features with device synchronization, excluding model loading, transfers to CPU and metric calculation.
+
+Outputs go to output/time48/development or output/time48/holdout. summary.csv stores per-seed results. comparison.csv stores per-split and overall means and descriptive paired standard deviations. timesteps.csv reports accuracy, mean errors, true-class margin and top-1 agreement with the midpoint. timing.csv records unanimity, device, old D0, fresh T0 and timings in seconds. NPZ files include all five-time and repeated-midpoint scores. Completed runs reuse their original scores and timings. Use --refresh or a fresh --out if changing the model, feature file, code, or hardware. Random draws can differ across devices.

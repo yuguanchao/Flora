@@ -41,7 +41,8 @@ def reference_indices(labels, seen, per_class, split):
     return rng.permutation(np.concatenate(rows))
 
 
-def seen_reference(folder, data, opts, out):
+def restore_proxy(folder, data, opts):
+    """Restore the shared D0 encoders, velocity model and unmodified top-1 graph."""
     import torch
     from models.fm import MappingNet
     from utils.neighbor_graph import Graph
@@ -54,20 +55,12 @@ def seen_reference(folder, data, opts, out):
     split, seed = int(data["split"]), int(data["seed"])
     eligible = task_definition(args.task_name)[2]
     expected = sorted(np.random.default_rng(split).choice(eligible, 8, replace=False).tolist())
-    if (args.task_name != "ntu60_xsub_seen48_unseen12" or args.graph_eval != "shared"
+    if (str(data["mode"]) != "d0" or args.task_name != "ntu60_xsub_seen48_unseen12" or args.graph_eval != "shared"
             or args.low_shot or not args.use_features or args.topk != 1
             or (args.split_seed, args.seed, saved["step"]) != (split, seed, data["steps"][-1])
             or ids != saved["classes"] or ids != expected
             or sorted(seen) != sorted(set(eligible) - set(ids))):
         raise ValueError(f"Snapshot / proxy split mismatch at {folder}")
-
-    path = ROOT / (opts.features or args.data_path)
-    with np.load(path, allow_pickle=False) as features:
-        labels = features["train_label"].reshape(-1)
-        idx = reference_indices(labels, seen, opts.per_class, split)
-        x = features["train_data"][idx]
-    if x.shape != (len(idx), args.ske_dim) or not np.isfinite(x).all():
-        raise ValueError(f"Invalid reference features in {path}")
 
     device = opts.device or ("cuda" if torch.cuda.is_available() else "cpu")
     raw = saved["raw_text"].to(device)
@@ -82,11 +75,30 @@ def seen_reference(folder, data, opts, out):
     gate = torch.as_tensor(data["gate"], device=device)
     if edges.shape != (len(ids), 1) or not torch.all(gate == 1):
         raise ValueError(f"Expected unmodified D0 top-1 graph at {folder}")
+    if not np.isin(data["neighbors"], eligible).all():
+        raise ValueError(f"Excluded class in proxy graph at {folder}")
     fused = raw.clone()
     fused[ids] = raw[ids] + args.mixed_weights * (sim[:, :, None] * raw[edges[:, 0]])
     for text, key in ((raw, "raw"), (fused, "attuned")):
         np.testing.assert_allclose(text[ids].mean(1).cpu().numpy(), data[key], atol=1e-5, rtol=1e-5)
     alternative = Graph(raw, edges, sim, torch.zeros_like(gate), list(range(len(ids))))
+    return model, fused, seen, alternative
+
+
+def seen_reference(folder, data, opts, out):
+    import torch
+
+    model, fused, seen, alternative = restore_proxy(folder, data, opts)
+    args, device = model.args, fused.device
+    ids = data["classes"].tolist()
+    split, seed = int(data["split"]), int(data["seed"])
+    path = ROOT / (opts.features or args.data_path)
+    with np.load(path, allow_pickle=False) as features:
+        labels = features["train_label"].reshape(-1)
+        idx = reference_indices(labels, seen, opts.per_class, split)
+        x = features["train_data"][idx]
+    if x.shape != (len(idx), args.ske_dim) or not np.isfinite(x).all():
+        raise ValueError(f"Invalid reference features in {path}")
 
     # predict_zsl shares both the skeleton latent and the text noise within a pair.
     torch.manual_seed(seed)
@@ -100,7 +112,7 @@ def seen_reference(folder, data, opts, out):
     tmp = target.with_suffix(".tmp.npz")
     np.savez_compressed(tmp,
                         indices=idx, classes=ids, seen=seen, fused=ref[0], raw=ref[1],
-                        step=saved["step"], seed=seed, split=split, features=str(path))
+                        step=int(data["steps"][-1]), seed=seed, split=split, features=str(path))
     tmp.replace(target)
     return ref
 

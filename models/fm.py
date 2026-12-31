@@ -449,7 +449,7 @@ class MappingNet(nn.Module):
 
     
     @torch.no_grad()
-    def predict_zsl(self, skeleton_data, unseen_classes, attuned_semantics, label, alternatives=None):
+    def predict_zsl(self, skeleton_data, unseen_classes, attuned_semantics, label, alternatives=None, *, path_times=()):
         # prepare skeleton embedding
         if not self.args.use_features:
             skeleton_embedding = self.shiftgcn(skeleton_data) 
@@ -470,7 +470,7 @@ class MappingNet(nn.Module):
         z0_text, _, _ = self.semantic_encoder(semantics_embedding, eps=eps)
         timestep = torch.ones(B, device=skeleton_embedding.device) * self.args.step_ratio
 
-        def score(text):
+        def score(text, timestep=timestep):
             source = text.unsqueeze(0).expand(B, -1, -1)
             state = self.psi(timestep, source, z1_ske)
             pred = self.velocity_predictor(state, timestep)
@@ -479,6 +479,17 @@ class MappingNet(nn.Module):
 
         errors = torch.stack([score(row) for row in z0_text], dim=1)
         result = {'predictions_idx': errors.argmin(dim=1), 'candidate_mse': errors}
+        if path_times:
+            # One draw of both latent endpoints for the entire interpolation path.
+            # Reuse the middle column exactly and keep peak DiT batch size unchanged.
+            along_path = []
+            for t in path_times:
+                if t == self.args.step_ratio:
+                    along_path.append(errors)
+                else:
+                    at = torch.full_like(timestep, t)
+                    along_path.append(torch.stack([score(row, at) for row in z0_text], dim=1))
+            result["path_mse"] = torch.stack(along_path)  # [time, sample, class]
         for name, graph in (alternatives or {}).items():
             if not graph.changed:
                 result[name] = errors
