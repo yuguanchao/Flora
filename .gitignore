@@ -1,3 +1,6 @@
 clip_weights/
 output/
 skeleton_features/
+__pycache__/
+clip-vit-large-patch14-336/
+pretrain_skeleton/save_models/*.pt
