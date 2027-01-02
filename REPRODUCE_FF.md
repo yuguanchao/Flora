@@ -2,6 +2,30 @@
 
 本分支使用预提取的骨架特征。运行环境沿用 Flora 的 Linux、CUDA、PyTorch、NumPy、PyYAML、pandas 和 Transformers 环境。脚本需要支持 `torch.load(..., weights_only=True)` 的 PyTorch。请在仓库根目录执行。数据与模型请按[原作者说明](https://github.com/cseeyangchen/Flora/tree/5ce56fdafd58a5cdd144554b2b381c19855e52d7)准备。
 
+## NTU Xsub 表 1 的 ZSL 与 GZSL
+
+`run_ff_table.py` 对应[原论文表 1](https://openaccess.thecvf.com/content/CVPR2026F/papers/Chen_Learning_by_Neighbor-Aware_Semantics_Deciding_by_Open-Form_Flows_Towards_Robust_CVPRF_2026_paper.pdf#page=6)带 † 的 SynSE 特征。仅需本地 CLIP 和四个 SynSE 特征文件。脚本还会到相邻的 `../flora1/` 目录查找资源。先在仓库根目录运行以下命令。
+
+```bash
+python run_ff_table.py --check
+python run_ff_table.py --splits 55_5 --seeds 1
+cat output/ff_table/table1/table1.md
+```
+
+全量运行会复用同名实验中已经完成的任务。脚本核对提交号和参数，不检查每个数据文件的内容。更换代码、数据或需要全新实验时请更换 `--run` 名字。避免同时写入同一实验目录。中断后可重复原命令，未完成的单次训练会从头开始。
+
+```bash
+python -u run_ff_table.py
+cat output/ff_table/table1/table1.md
+```
+
+四个划分依次是 NTU60 的 55/5、48/12 和 NTU120 的 110/10、96/24。种子为 1、2、3。每个划分和种子分别执行 ZSL 和 GZSL 训练，使用 YAML 中对应的邻居融合权重，共 24 次。保留中间评估的 VAE 随机采样，只在固定第 1200 步计算测试成绩。每个设置内部的三种推理共享模型权重。
+
+- Flora 为本仓库预提取特征实现的采样对照，时间步 0.5。Early 共享采样，时间步 0.1。FF 使用后验均值和时间步 0。三行均为本地实验，独立原版复现见下节。
+- Acc 只在未见类上分类。GZSL 在全部类别上分类，按原代码比较已见类与未见类的最小完整 MSE 之比。比值大于配置的 0.75 时选择未见类，否则选择已见类。FF 在取比值前加回查询平方范数项。首个批次用相同随机数核对 Flora GZSL 预测，并抽查 FF 与直接计算的误差。未使用测试标签调阈值。
+- S 和 U 分别按已见、未见样本统计准确率。每个种子先计算 H = 2SU/(S+U)，再跨种子平均。零分母时 H 记为 0。
+- `output/ff_table/table1/` 中，`table1.csv` 是按论文顺序排列的宽表，`table1.md` 便于终端阅读，`summary.csv` 包含标准差，`seeds.csv` 保存逐种子成绩。汇总只覆盖本次命令选中的已完成配对。若运行过子集，重新执行全量命令即可恢复全表。每次训练还保存日志、预测、推理权重和配置记录。
+
 ## 先跑 NTU60 SynSE 48/12
 
 ```bash
